@@ -73,7 +73,6 @@ public sealed class AppSettings
 
     public bool OpenFolderAfterDownload { get; set; } = false;
 
-    public bool MinimizeToTrayOnClose { get; set; } = true;
 
     public bool ShowTorrentFilePicker { get; set; } = true;
 
