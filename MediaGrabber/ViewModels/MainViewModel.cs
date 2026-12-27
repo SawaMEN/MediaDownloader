@@ -59,7 +59,6 @@ public sealed class MainViewModel : ObservableObject
     private bool _isYtDlpInstalled;
     private bool _isFfmpegInstalled;
     private bool _isAria2Installed;
-    private bool _isVetroffExeInstalled;
     private string _ytDlpVersion = "Не установлен";
     private bool _isInstallingTools;
     private double _toolsInstallProgress;
@@ -75,7 +74,7 @@ public sealed class MainViewModel : ObservableObject
     {
         _settingsService = new SettingsService();
         _toolManager = new ToolManagerService();
-        _vetroffProxy = new VetroffProxyService(_toolManager);
+        _vetroffProxy = new VetroffProxyService();
         _ytDlpService = new YtDlpService(_toolManager, _vetroffProxy);
         _aria2Service = new Aria2TorrentService(_toolManager, _vetroffProxy);
         _directFileService = new DirectFileDownloadService(_vetroffProxy);
@@ -206,7 +205,6 @@ public sealed class MainViewModel : ObservableObject
         ImportVetroffFileCommand = new RelayCommand(ImportVetroffLinkFromFile);
         ClearVetroffLinkCommand = new RelayCommand(ClearVetroffLink);
         TestVetroffConnectionCommand = new AsyncRelayCommand(TestVetroffConnectionAsync, () => IsVetroffConnected && !IsVetroffBusy);
-        BrowseVetroffExeCommand = new RelayCommand(BrowseCustomVetroffExe);
 
         // History Commands
         DownloadAgainCommand = new RelayCommand(p =>
@@ -517,20 +515,7 @@ public sealed class MainViewModel : ObservableObject
         }
     }
 
-    public string CustomVetroffExePath
-    {
-        get => _settings.CustomVetroffExePath;
-        set
-        {
-            if (_settings.CustomVetroffExePath != value)
-            {
-                _settings.CustomVetroffExePath = value;
-                OnPropertyChanged();
-                RefreshToolStatus();
-                _settingsService.SaveSettings(_settings);
-            }
-        }
-    }
+    public bool IsVetroffEmbeddedReady => _vetroffProxy.IsEmbeddedModuleAvailable;
 
     public bool IsVetroffConnected => _vetroffProxy.IsConnected;
 
@@ -780,19 +765,6 @@ public sealed class MainViewModel : ObservableObject
         }
     }
 
-    public bool IsVetroffExeInstalled
-    {
-        get => _isVetroffExeInstalled;
-        private set
-        {
-            if (SetProperty(ref _isVetroffExeInstalled, value))
-            {
-                OnPropertyChanged(nameof(AreToolsReady));
-                OnPropertyChanged(nameof(EngineStatusLabel));
-            }
-        }
-    }
-
     public bool AreToolsReady => IsYtDlpInstalled && IsFfmpegInstalled && IsAria2Installed;
 
     public string EngineStatusLabel => AreToolsReady
@@ -884,7 +856,6 @@ public sealed class MainViewModel : ObservableObject
     public ICommand ImportVetroffFileCommand { get; }
     public ICommand ClearVetroffLinkCommand { get; }
     public ICommand TestVetroffConnectionCommand { get; }
-    public ICommand BrowseVetroffExeCommand { get; }
 
     public ICommand DownloadAgainCommand { get; }
     public ICommand DeleteHistoryEntryCommand { get; }
@@ -906,7 +877,7 @@ public sealed class MainViewModel : ObservableObject
                 YtDlpVersion = version;
         }
 
-        if (_settings.VetroffAutoConnect && _settings.VetroffEnabled && VetroffProfile.IsValid && IsVetroffExeInstalled)
+        if (_settings.VetroffAutoConnect && _settings.VetroffEnabled && VetroffProfile.IsValid && IsVetroffEmbeddedReady)
         {
             await ConnectVetroffInternalAsync(silentError: true);
         }
@@ -996,30 +967,6 @@ public sealed class MainViewModel : ObservableObject
             ActiveTab = NavigationTab.Settings;
             ShowToast("Вставьте ссылку vetroff:// в разделе Настройки", isError: true);
             return;
-        }
-
-        if (!IsVetroffExeInstalled)
-        {
-            var answer = MessageBox.Show(
-                "Компонент vetroff.exe ещё не установлен. Скачать и установить автоматически?",
-                "Установка VetrOFF Proxy",
-                MessageBoxButton.YesNo,
-                MessageBoxImage.Question);
-
-            if (answer == MessageBoxResult.Yes)
-            {
-                await InstallOrUpdateToolsAsync(forceUpdateYtDlp: false);
-                RefreshToolStatus();
-                if (!IsVetroffExeInstalled)
-                {
-                    ShowToast("Не удалось скачать vetroff.exe. Укажите путь к файлу вручную в Настройках.", isError: true);
-                    return;
-                }
-            }
-            else
-            {
-                return;
-            }
         }
 
         await ConnectVetroffInternalAsync(silentError: false);
@@ -1113,21 +1060,6 @@ public sealed class MainViewModel : ObservableObject
         var (ok, message) = await _vetroffProxy.TestConnectionAsync(_settings);
         VetroffTestResult = message;
         ShowToast(message, isError: !ok);
-    }
-
-    private void BrowseCustomVetroffExe()
-    {
-        var dialog = new OpenFileDialog
-        {
-            Title = "Выберите vetroff.exe",
-            Filter = "Исполняемые файлы (*.exe)|*.exe"
-        };
-
-        if (dialog.ShowDialog() == true)
-        {
-            CustomVetroffExePath = dialog.FileName;
-            ShowToast("Путь к vetroff.exe сохранён");
-        }
     }
 
     // ==================== Catalog Search Logic ====================
@@ -1569,7 +1501,7 @@ public sealed class MainViewModel : ObservableObject
 
         try
         {
-            await _toolManager.InstallOrUpdateToolsAsync(forceUpdateYtDlp, CustomVetroffExePath, progress);
+            await _toolManager.InstallOrUpdateToolsAsync(forceUpdateYtDlp, progress);
             RefreshToolStatus();
             var version = await _toolManager.GetYtDlpVersionAsync();
             if (!string.IsNullOrWhiteSpace(version))
@@ -1593,7 +1525,7 @@ public sealed class MainViewModel : ObservableObject
         IsYtDlpInstalled = _toolManager.IsYtDlpAvailable;
         IsFfmpegInstalled = _toolManager.IsFfmpegAvailable;
         IsAria2Installed = _toolManager.IsAria2Available;
-        IsVetroffExeInstalled = _toolManager.IsVetroffAvailable(CustomVetroffExePath);
+        OnPropertyChanged(nameof(IsVetroffEmbeddedReady));
         if (!IsYtDlpInstalled)
             YtDlpVersion = "Не установлен";
     }

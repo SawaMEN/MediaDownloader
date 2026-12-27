@@ -1215,30 +1215,7 @@
                                         <CheckBox Style="{StaticResource ToggleSwitchStyle}"
                                                   Content="Автоматически подключать VetrOFF Proxy при запуске программы"
                                                   IsChecked="{Binding VetroffAutoConnect}"
-                                                  Margin="0,0,0,10" />
-
-                                        <!-- Optional custom vetroff.exe path -->
-                                        <TextBlock Text="Свой путь к vetroff.exe (необязательно — если используете сборку с Mozilla NSS / REALITY)"
-                                                   FontSize="11.5"
-                                                   Foreground="{StaticResource TextMutedBrush}"
-                                                   Margin="0,2,0,5" />
-                                        <Grid>
-                                            <Grid.ColumnDefinitions>
-                                                <ColumnDefinition Width="*" />
-                                                <ColumnDefinition Width="Auto" />
-                                            </Grid.ColumnDefinitions>
-                                            <Grid Grid.Column="0">
-                                                <TextBox Style="{StaticResource ModernTextBoxStyle}" Text="{Binding CustomVetroffExePath, UpdateSourceTrigger=PropertyChanged}" />
-                                                <TextBlock Text="По умолчанию используется встроенный vetroff.exe"
-                                                           Foreground="{StaticResource TextMutedBrush}"
-                                                           FontSize="12"
-                                                           IsHitTestVisible="False"
-                                                           VerticalAlignment="Center"
-                                                           Margin="13,0,0,0"
-                                                           Visibility="{Binding CustomVetroffExePath, Converter={StaticResource EmptyToVis}}" />
-                                            </Grid>
-                                            <Button Grid.Column="1" Content="Обзор…" Style="{StaticResource SecondaryButtonStyle}" Margin="8,0,0,0" Command="{Binding BrowseVetroffExeCommand}" />
-                                        </Grid>
+                                                  Margin="0,0,0,6" />
 
                                         <!-- Status / Test Output -->
                                         <TextBlock Text="{Binding VetroffTestResult}"
@@ -1444,16 +1421,16 @@
                                             <Border Grid.Row="2" Grid.Column="1" Background="{StaticResource BgInputBrush}" CornerRadius="10" Padding="12" Margin="6,0,0,0">
                                                 <StackPanel>
                                                     <StackPanel Orientation="Horizontal">
-                                                        <Ellipse Width="8" Height="8" Fill="{Binding IsVetroffExeInstalled, Converter={StaticResource BoolToStatusBrush}}" Margin="0,0,7,0" />
-                                                        <TextBlock Text="vetroff.exe (VetrOFF VPN)" FontWeight="SemiBold" FontSize="13" />
+                                                        <Ellipse Width="8" Height="8" Fill="{Binding IsVetroffEmbeddedReady, Converter={StaticResource BoolToStatusBrush}}" Margin="0,0,7,0" />
+                                                        <TextBlock Text="VetrOFF Proxy (встроен)" FontWeight="SemiBold" FontSize="13" />
                                                     </StackPanel>
                                                     <TextBlock FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" Margin="15,4,0,0">
                                                         <TextBlock.Style>
                                                             <Style TargetType="TextBlock">
-                                                                <Setter Property="Text" Value="Не установлен" />
+                                                                <Setter Property="Text" Value="Не скомпилирован" />
                                                                 <Style.Triggers>
-                                                                    <DataTrigger Binding="{Binding IsVetroffExeInstalled}" Value="True">
-                                                                        <Setter Property="Text" Value="Установлен и готов" />
+                                                                    <DataTrigger Binding="{Binding IsVetroffEmbeddedReady}" Value="True">
+                                                                        <Setter Property="Text" Value="Встроен внутрь клиента" />
                                                                     </DataTrigger>
                                                                 </Style.Triggers>
                                                             </Style>

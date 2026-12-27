@@ -41,8 +41,6 @@ public sealed class AppSettings
 
     public VetroffRouteMode VetroffRouteMode { get; set; } = VetroffRouteMode.SmartRfBypass;
 
-    public string CustomVetroffExePath { get; set; } = string.Empty;
-
     // Optional NNM-Club session cookie (if guest tracker search requires login)
     public string NnmClubCookie { get; set; } = string.Empty;
 }

@@ -3,6 +3,9 @@ bin/
 obj/
 publish/
 dist/
+vetroff-src/
+MediaGrabber/Native/*.dll
+MediaGrabber/Native/*.h
 *.user
 *.suo
 *.userosscache

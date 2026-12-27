@@ -2,34 +2,53 @@ using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Net.Http;
+using System.Runtime.InteropServices;
 using System.Text;
-using System.Text.Json;
 using MediaGrabber.Models;
 
 namespace MediaGrabber.Services;
 
+internal static class VetroffNativeBridge
+{
+    public const string DllName = "vetroff_bridge.dll";
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    public static extern int VetroffStart(
+        byte[] linkUtf8,
+        byte[] listenAddrUtf8,
+        byte[] outAddrBuf,
+        int outAddrLen,
+        byte[] errBuf,
+        int errBufLen);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    public static extern void VetroffStop();
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    public static extern int VetroffIsRunning();
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    public static extern int VetroffValidateLink(
+        byte[] linkUtf8,
+        byte[] errBuf,
+        int errBufLen);
+}
+
 public sealed class VetroffProxyService : IDisposable
 {
-    private readonly ToolManagerService _toolManager;
-    private readonly string _linkFilePath;
     private readonly object _sync = new();
-
-    private Process? _process;
-    private CancellationTokenSource? _logCts;
     private string _activeListenAddress = string.Empty;
-    private string _lastLogLine = string.Empty;
+    private string _lastLogLine = "Встроенный модуль готов";
+    private bool _nativeLoaded;
 
     public event Action? StateChanged;
 
-    public VetroffProxyService(ToolManagerService toolManager)
+    public VetroffProxyService()
     {
-        _toolManager = toolManager;
-        var appDir = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "MediaGrabber");
-        Directory.CreateDirectory(appDir);
-        _linkFilePath = Path.Combine(appDir, "vetroff.link");
+        _nativeLoaded = CheckNativeBridgeAvailable();
     }
+
+    public bool IsEmbeddedModuleAvailable => _nativeLoaded;
 
     public bool IsConnected
     {
@@ -37,7 +56,17 @@ public sealed class VetroffProxyService : IDisposable
         {
             lock (_sync)
             {
-                return _process is not null && !_process.HasExited && !string.IsNullOrWhiteSpace(_activeListenAddress);
+                if (!_nativeLoaded || string.IsNullOrWhiteSpace(_activeListenAddress))
+                    return false;
+
+                try
+                {
+                    return VetroffNativeBridge.VetroffIsRunning() == 1;
+                }
+                catch
+                {
+                    return false;
+                }
             }
         }
     }
@@ -64,209 +93,81 @@ public sealed class VetroffProxyService : IDisposable
         }
     }
 
-    public async Task StartAsync(AppSettings settings, CancellationToken ct = default)
+    public Task StartAsync(AppSettings settings, CancellationToken ct = default)
     {
-        Stop();
-
-        var parsed = VetroffLinkParser.Parse(settings.VetroffLink);
-        if (!parsed.IsValid)
-            throw new InvalidOperationException(parsed.ErrorMessage);
-
-        var exePath = _toolManager.FindVetroffPath(settings.CustomVetroffExePath)
-            ?? throw new InvalidOperationException("Не найден vetroff.exe. Нажмите «Обновить / Установить» или укажите путь к vetroff.exe в настройках.");
-
-        var cleanLink = VetroffLinkParser.ExtractLink(settings.VetroffLink);
-        await File.WriteAllTextAsync(_linkFilePath, cleanLink + Environment.NewLine, new UTF8Encoding(false), ct);
-
-        var port = Math.Clamp(settings.VetroffLocalPort, 1025, 65000);
-        var listenArg = $"127.0.0.1:{port}";
-
-        var psi = new ProcessStartInfo
+        return Task.Run(() =>
         {
-            FileName = exePath,
-            UseShellExecute = false,
-            RedirectStandardInput = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            CreateNoWindow = true,
-            StandardOutputEncoding = Encoding.UTF8,
-            StandardErrorEncoding = Encoding.UTF8
-        };
+            ct.ThrowIfCancellationRequested();
 
-        psi.ArgumentList.Add("client");
-        psi.ArgumentList.Add("--link-file");
-        psi.ArgumentList.Add(_linkFilePath);
-        psi.ArgumentList.Add("--listen");
-        psi.ArgumentList.Add(listenArg);
-        psi.ArgumentList.Add("--events-json");
-        psi.ArgumentList.Add("--shutdown-on-stdin-eof");
+            var parsed = VetroffLinkParser.Parse(settings.VetroffLink);
+            if (!parsed.IsValid)
+                throw new InvalidOperationException(parsed.ErrorMessage);
 
-        var process = Process.Start(psi)
-            ?? throw new InvalidOperationException("Не удалось запустить процесс vetroff.exe.");
-
-        var readyTcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var recentErrors = new List<string>();
-        var logCts = new CancellationTokenSource();
-
-        lock (_sync)
-        {
-            _process = process;
-            _logCts = logCts;
-            _activeListenAddress = string.Empty;
-            _lastLogLine = "Запуск VetrOFF Proxy...";
-        }
-
-        process.EnableRaisingEvents = true;
-        process.Exited += (_, _) =>
-        {
-            string errSummary;
-            lock (recentErrors)
+            if (!_nativeLoaded)
             {
-                errSummary = recentErrors.Count > 0
-                    ? string.Join(" | ", recentErrors.TakeLast(3))
-                    : $"Процесс vetroff.exe завершился (код {process.ExitCode})";
+                _nativeLoaded = CheckNativeBridgeAvailable();
+                if (!_nativeLoaded)
+                    throw new InvalidOperationException("Встроенный модуль VetrOFF недоступен в этой сборке. Скачайте официальный Dev-билд.");
             }
 
+            var cleanLink = VetroffLinkParser.ExtractLink(settings.VetroffLink);
+            var port = Math.Clamp(settings.VetroffLocalPort, 1025, 65000);
+            var listenArg = $"127.0.0.1:{port}";
+
+            var linkBytes = ToNullTerminatedUtf8(cleanLink);
+            var listenBytes = ToNullTerminatedUtf8(listenArg);
+            var outAddrBuf = new byte[256];
+            var errBuf = new byte[1024];
+
+            int rc;
             lock (_sync)
             {
-                _activeListenAddress = string.Empty;
-                _lastLogLine = TranslateVetroffError(errSummary);
+                rc = VetroffNativeBridge.VetroffStart(
+                    linkBytes,
+                    listenBytes,
+                    outAddrBuf,
+                    outAddrBuf.Length,
+                    errBuf,
+                    errBuf.Length);
+
+                if (rc != 0)
+                {
+                    var rawErr = ReadNullTerminatedUtf8(errBuf);
+                    var friendly = TranslateVetroffError(rawErr);
+                    _activeListenAddress = string.Empty;
+                    _lastLogLine = friendly;
+                    throw new InvalidOperationException(friendly);
+                }
+
+                _activeListenAddress = ReadNullTerminatedUtf8(outAddrBuf);
+                if (string.IsNullOrWhiteSpace(_activeListenAddress))
+                    _activeListenAddress = listenArg;
+
+                _lastLogLine = $"Подключено внутри клиента (SOCKS5 {_activeListenAddress})";
             }
 
-            readyTcs.TrySetException(new InvalidOperationException(TranslateVetroffError(errSummary)));
             StateChanged?.Invoke();
-        };
-
-        // Read structured JSON lifecycle events from stdout
-        _ = Task.Run(async () =>
-        {
-            try
-            {
-                string? line;
-                while ((line = await process.StandardOutput.ReadLineAsync(logCts.Token)) is not null)
-                {
-                    if (string.IsNullOrWhiteSpace(line))
-                        continue;
-
-                    try
-                    {
-                        using var doc = JsonDocument.Parse(line);
-                        var root = doc.RootElement;
-                        if (root.TryGetProperty("type", out var tProp) &&
-                            string.Equals(tProp.GetString(), "ready", StringComparison.OrdinalIgnoreCase))
-                        {
-                            var addr = root.TryGetProperty("tcp_listen", out var aProp) && aProp.ValueKind == JsonValueKind.String
-                                ? aProp.GetString() ?? listenArg
-                                : listenArg;
-
-                            lock (_sync)
-                            {
-                                _activeListenAddress = addr;
-                                _lastLogLine = $"Подключено (SOCKS5 {addr})";
-                            }
-                            readyTcs.TrySetResult(addr);
-                            StateChanged?.Invoke();
-                        }
-                    }
-                    catch
-                    {
-                        // Non-JSON informational line
-                    }
-                }
-            }
-            catch
-            {
-                // Process stopped
-            }
-        });
-
-        // Read diagnostics from stderr
-        _ = Task.Run(async () =>
-        {
-            try
-            {
-                string? line;
-                while ((line = await process.StandardError.ReadLineAsync(logCts.Token)) is not null)
-                {
-                    if (string.IsNullOrWhiteSpace(line))
-                        continue;
-
-                    var trimmed = line.Trim();
-                    lock (recentErrors)
-                    {
-                        recentErrors.Add(trimmed);
-                        if (recentErrors.Count > 20)
-                            recentErrors.RemoveAt(0);
-                    }
-
-                    lock (_sync)
-                    {
-                        _lastLogLine = trimmed;
-                    }
-                }
-            }
-            catch
-            {
-                // Process stopped
-            }
-        });
-
-        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeoutCts.CancelAfter(TimeSpan.FromSeconds(10));
-
-        try
-        {
-            await readyTcs.Task.WaitAsync(timeoutCts.Token);
-        }
-        catch (OperationCanceledException)
-        {
-            Stop();
-            throw new InvalidOperationException("Превышено время ожидания запуска VetrOFF Proxy (10 сек).");
-        }
-        catch
-        {
-            Stop();
-            throw;
-        }
+        }, ct);
     }
 
     public void Stop()
     {
-        Process? proc;
-        CancellationTokenSource? cts;
-
         lock (_sync)
         {
-            proc = _process;
-            cts = _logCts;
-            _process = null;
-            _logCts = null;
-            _activeListenAddress = string.Empty;
-            _lastLogLine = "Отключено";
-        }
-
-        cts?.Cancel();
-        cts?.Dispose();
-
-        if (proc is not null)
-        {
-            try
+            if (_nativeLoaded)
             {
-                if (!proc.HasExited)
+                try
                 {
-                    try { proc.StandardInput.Close(); } catch { /* ignore */ }
-                    if (!proc.WaitForExit(1200))
-                        proc.Kill(entireProcessTree: true);
+                    VetroffNativeBridge.VetroffStop();
+                }
+                catch
+                {
+                    // Ignore shutdown errors
                 }
             }
-            catch
-            {
-                // Ignore cleanup errors
-            }
-            finally
-            {
-                proc.Dispose();
-            }
+
+            _activeListenAddress = string.Empty;
+            _lastLogLine = "Отключено";
         }
 
         StateChanged?.Invoke();
@@ -325,7 +226,7 @@ public sealed class VetroffProxyService : IDisposable
     public async Task<(bool Ok, string Message)> TestConnectionAsync(AppSettings settings, CancellationToken ct = default)
     {
         if (!IsConnected)
-            return (false, "VetrOFF Proxy не запущен. Сначала нажмите «Подключить».");
+            return (false, "VetrOFF Proxy не запущен. Сначала нажмите «Подключить VPN».");
 
         var sw = Stopwatch.StartNew();
         try
@@ -335,7 +236,7 @@ public sealed class VetroffProxyService : IDisposable
             sw.Stop();
 
             if (response.IsSuccessStatusCode || response.StatusCode == HttpStatusCode.NoContent)
-                return (true, $"YouTube доступен через VetrOFF ({sw.ElapsedMilliseconds} мс)");
+                return (true, $"YouTube доступен через встроенный VetrOFF ({sw.ElapsedMilliseconds} мс)");
 
             return (false, $"Ответ сервера: {(int)response.StatusCode} ({sw.ElapsedMilliseconds} мс)");
         }
@@ -346,13 +247,48 @@ public sealed class VetroffProxyService : IDisposable
         }
     }
 
+    private static bool CheckNativeBridgeAvailable()
+    {
+        try
+        {
+            var localPath = Path.Combine(AppContext.BaseDirectory, VetroffNativeBridge.DllName);
+            if (File.Exists(localPath) && NativeLibrary.TryLoad(localPath, out _))
+                return true;
+
+            return NativeLibrary.TryLoad(VetroffNativeBridge.DllName, out _);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static byte[] ToNullTerminatedUtf8(string value)
+    {
+        var utf8 = Encoding.UTF8.GetBytes(value);
+        var result = new byte[utf8.Length + 1];
+        Buffer.BlockCopy(utf8, 0, result, 0, utf8.Length);
+        return result;
+    }
+
+    private static string ReadNullTerminatedUtf8(byte[] buffer)
+    {
+        int len = Array.IndexOf(buffer, (byte)0);
+        if (len < 0)
+            len = buffer.Length;
+        return Encoding.UTF8.GetString(buffer, 0, len).Trim();
+    }
+
     private static string TranslateVetroffError(string raw)
     {
+        if (string.IsNullOrWhiteSpace(raw))
+            return "Не удалось запустить встроенный VetrOFF Proxy.";
+
         var lower = raw.ToLowerInvariant();
         if (lower.Contains("reality") && (lower.Contains("unavailable") || lower.Contains("not supported") || lower.Contains("nss")))
-            return "Эта ссылка использует режим REALITY (требуется сборка vetroff.exe с Mozilla NSS). Укажите путь к NSS-сборке или используйте обычную TLS-ссылку.";
+            return "Эта ссылка использует режим REALITY (требуется сборка с Mozilla NSS). Используйте стандартную TLS-ссылку vetroff://.";
 
-        if (lower.Contains("address already in use") || lower.Contains("bind"))
+        if (lower.Contains("address already in use") || lower.Contains("bind") || lower.Contains("only one usage"))
             return "Локальный порт уже занят. Измените порт SOCKS5 в настройках VetrOFF.";
 
         if (lower.Contains("invalid vetroff"))

@@ -10,7 +10,6 @@ public sealed class ToolManagerService
     private const string YtDlpDownloadUrl = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe";
     private const string FfmpegZipUrl = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip";
     private const string Aria2ZipUrl = "https://github.com/aria2/aria2/releases/download/release-1.37.0/aria2-1.37.0-win-64bit-build1.zip";
-    private const string VetroffDownloadUrl = "https://github.com/SawaMEN/MediaDownloader/releases/download/dev/vetroff.exe";
 
     private static readonly HttpClient Http = new()
     {
@@ -19,7 +18,7 @@ public sealed class ToolManagerService
 
     static ToolManagerService()
     {
-        Http.DefaultRequestHeaders.UserAgent.ParseAdd("MediaGrabber/1.1 (+https://github.com/SawaMEN/MediaDownloader)");
+        Http.DefaultRequestHeaders.UserAgent.ParseAdd("MediaGrabber/1.2 (+https://github.com/SawaMEN/MediaDownloader)");
     }
 
     public string ToolsDirectory { get; }
@@ -37,18 +36,9 @@ public sealed class ToolManagerService
     public string? FindFfmpegPath() => FindExecutable("ffmpeg.exe");
     public string? FindAria2Path() => FindExecutable("aria2c.exe");
 
-    public string? FindVetroffPath(string? customPath = null)
-    {
-        if (!string.IsNullOrWhiteSpace(customPath) && File.Exists(customPath))
-            return customPath;
-
-        return FindExecutable("vetroff.exe");
-    }
-
     public bool IsYtDlpAvailable => FindYtDlpPath() is not null;
     public bool IsFfmpegAvailable => FindFfmpegPath() is not null;
     public bool IsAria2Available => FindAria2Path() is not null;
-    public bool IsVetroffAvailable(string? customPath = null) => FindVetroffPath(customPath) is not null;
 
     public async Task<string?> GetYtDlpVersionAsync(CancellationToken ct = default)
     {
@@ -84,7 +74,6 @@ public sealed class ToolManagerService
 
     public async Task InstallOrUpdateToolsAsync(
         bool forceUpdateYtDlp,
-        string? customVetroffPath = null,
         IProgress<(double Percent, string Message)>? progress = null,
         CancellationToken ct = default)
     {
@@ -93,9 +82,8 @@ public sealed class ToolManagerService
         bool needYtDlp = forceUpdateYtDlp || !IsYtDlpAvailable;
         bool needFfmpeg = !IsFfmpegAvailable;
         bool needAria2 = !IsAria2Available;
-        bool needVetroff = !IsVetroffAvailable(customVetroffPath);
 
-        if (!needYtDlp && !needFfmpeg && !needAria2 && !needVetroff)
+        if (!needYtDlp && !needFfmpeg && !needAria2)
         {
             progress?.Report((100, "Все компоненты уже установлены"));
             return;
@@ -132,27 +120,6 @@ public sealed class ToolManagerService
                 finally
                 {
                     TryDelete(zipPath);
-                }
-            });
-        }
-
-        if (needVetroff)
-        {
-            steps.Add(async (startPct, share) =>
-            {
-                progress?.Report((startPct, "Скачивание vetroff.exe (VetrOFF Proxy)..."));
-                var target = Path.Combine(ToolsDirectory, "vetroff.exe");
-                var temp = target + ".tmp";
-                try
-                {
-                    await DownloadFileWithProgressAsync(VetroffDownloadUrl, temp,
-                        p => progress?.Report((startPct + p / 100.0 * share, $"Скачивание vetroff.exe... {p:0}%")), ct);
-                    File.Move(temp, target, overwrite: true);
-                }
-                catch
-                {
-                    TryDelete(temp);
-                    // Non-fatal if user hasn't published vetroff.exe yet; other tools still finish
                 }
             });
         }

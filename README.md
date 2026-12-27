@@ -6,7 +6,7 @@
 
 ## Скачать готовую Dev-сборку
 
-При каждом изменении кода GitHub Actions автоматически собирает `MediaGrabber.exe` + `vetroff.exe` и обновляет пре-релиз:
+При каждом изменении кода GitHub Actions автоматически собирает **единый** `MediaGrabber.exe` (со встроенным внутри VetrOFF Proxy — без отдельного `vetroff.exe`) и обновляет пре-релиз:
 
 👉 **[Скачать последний Dev-билд (Releases → dev)](https://github.com/SawaMEN/MediaDownloader/releases/tag/dev)**
 
