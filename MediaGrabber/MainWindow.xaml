@@ -251,7 +251,7 @@
                             <StackPanel>
                                 <TextBlock Text="{Binding UpdateBannerText}" FontSize="11.5" FontWeight="SemiBold" TextWrapping="Wrap" />
                                 <ProgressBar Style="{StaticResource ModernProgressBarStyle}"
-                                             Value="{Binding UpdateDownloadProgress}"
+                                             Value="{Binding UpdateDownloadProgress, Mode=OneWay}"
                                              Maximum="100"
                                              Height="4"
                                              Margin="0,6,0,0"
@@ -355,7 +355,7 @@
                                            Margin="16,3,0,0" />
 
                                 <ProgressBar Style="{StaticResource ModernProgressBarStyle}"
-                                             Value="{Binding ToolsInstallProgress}"
+                                             Value="{Binding ToolsInstallProgress, Mode=OneWay}"
                                              Maximum="100"
                                              Height="5"
                                              Margin="0,8,0,0"
@@ -689,7 +689,7 @@
                                                                 </StackPanel>
                                                             </Grid>
 
-                                                            <ProgressBar Style="{StaticResource ModernProgressBarStyle}" Value="{Binding Progress}" Maximum="100" IsIndeterminate="{Binding IsIndeterminate}" Margin="0,9,0,6" />
+                                                            <ProgressBar Style="{StaticResource ModernProgressBarStyle}" Value="{Binding Progress, Mode=OneWay}" Maximum="100" IsIndeterminate="{Binding IsIndeterminate}" Margin="0,9,0,6" />
 
                                                             <Grid>
                                                                 <Grid.ColumnDefinitions>
@@ -1350,7 +1350,7 @@
 
                                         <StackPanel Margin="0,0,0,12" Visibility="{Binding IsInstallingTools, Converter={StaticResource BoolToVis}}">
                                             <TextBlock Text="{Binding ToolsInstallStatus}" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,0,0,6" />
-                                            <ProgressBar Style="{StaticResource ModernProgressBarStyle}" Value="{Binding ToolsInstallProgress}" Maximum="100" />
+                                            <ProgressBar Style="{StaticResource ModernProgressBarStyle}" Value="{Binding ToolsInstallProgress, Mode=OneWay}" Maximum="100" />
                                         </StackPanel>
 
                                         <WrapPanel>
