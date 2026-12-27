@@ -2,7 +2,6 @@ using System.ComponentModel;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
-using MediaGrabber.Services;
 using MediaGrabber.ViewModels;
 
 namespace MediaGrabber;
@@ -10,32 +9,12 @@ namespace MediaGrabber;
 public partial class MainWindow : Window
 {
     private readonly MainViewModel _viewModel;
-    private readonly TrayIconService _trayIcon = new();
-    private bool _forceExit;
-    private bool _shownTrayHint;
-
     public MainWindow()
     {
         InitializeComponent();
         _viewModel = new MainViewModel();
         DataContext = _viewModel;
 
-        _viewModel.TrayNotificationRequested += (title, message) =>
-        {
-            Dispatcher.InvokeAsync(() =>
-            {
-                if (!IsVisible || WindowState == WindowState.Minimized)
-                    _trayIcon.ShowBalloon(title, message);
-            });
-        };
-
-        _trayIcon.RestoreRequested += () => Dispatcher.InvokeAsync(RestoreFromTray);
-        _trayIcon.ContextMenuRequested += () => Dispatcher.InvokeAsync(ShowTrayContextMenu);
-    }
-
-    private void Window_SourceInitialized(object? sender, EventArgs e)
-    {
-        _trayIcon.Attach(this);
     }
 
     private async void Window_Loaded(object sender, RoutedEventArgs e)
@@ -48,70 +27,7 @@ public partial class MainWindow : Window
         _viewModel.TryAutoPasteFromClipboard();
     }
 
-    private void Window_Closing(object? sender, CancelEventArgs e)
-    {
-        if (!_forceExit && _viewModel.MinimizeToTrayOnClose)
-        {
-            e.Cancel = true;
-            HideToTray();
-            return;
-        }
-
-        _trayIcon.Dispose();
-        _viewModel.Shutdown();
-    }
-
-    private void HideToTray()
-    {
-        Hide();
-        if (!_shownTrayHint)
-        {
-            _shownTrayHint = true;
-            _trayIcon.ShowBalloon("MediaGrabber работает в фоне", "Загрузки продолжаются. Нажмите на иконку в трее, чтобы открыть окно.");
-        }
-    }
-
-    private void RestoreFromTray()
-    {
-        Show();
-        if (WindowState == WindowState.Minimized)
-            WindowState = WindowState.Normal;
-        Activate();
-    }
-
-    private void ShowTrayContextMenu()
-    {
-        var menu = new ContextMenu();
-
-        var openItem = new MenuItem { Header = "Открыть MediaGrabber" };
-        openItem.Click += (_, _) => RestoreFromTray();
-        menu.Items.Add(openItem);
-
-        var vpnItem = new MenuItem
-        {
-            Header = _viewModel.IsVetroffConnected ? "Отключить VetrOFF VPN" : "Подключить VetrOFF VPN"
-        };
-        vpnItem.Click += (_, _) =>
-        {
-            if (_viewModel.ToggleVetroffCommand.CanExecute(null))
-                _viewModel.ToggleVetroffCommand.Execute(null);
-        };
-        menu.Items.Add(vpnItem);
-
-        menu.Items.Add(new Separator());
-
-        var exitItem = new MenuItem { Header = "Выход" };
-        exitItem.Click += (_, _) =>
-        {
-            _forceExit = true;
-            Close();
-        };
-        menu.Items.Add(exitItem);
-
-        menu.IsOpen = true;
-    }
-
-    private void HideToTrayButton_Click(object sender, RoutedEventArgs e) => HideToTray();
+    private void Window_Closing(object? sender, CancelEventArgs e) => _viewModel.Shutdown();
 
     private void MinimizeButton_Click(object sender, RoutedEventArgs e) => WindowState = WindowState.Minimized;
 
