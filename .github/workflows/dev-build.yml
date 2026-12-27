@@ -76,6 +76,37 @@ jobs:
           New-Item -ItemType Directory -Force -Path ./dist | Out-Null
           Copy-Item ./dist/win-x64/MediaGrabber.exe ./dist/MediaGrabber.exe
 
+      - name: Smoke test standalone executable
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $testDir = Join-Path $env:RUNNER_TEMP "MediaGrabber-smoke"
+          New-Item -ItemType Directory -Force -Path $testDir | Out-Null
+          Copy-Item ./dist/MediaGrabber.exe $testDir
+          $process = Start-Process -FilePath (Join-Path $testDir "MediaGrabber.exe") -WorkingDirectory $testDir -PassThru
+          try {
+            $deadline = (Get-Date).AddSeconds(60)
+            do {
+              Start-Sleep -Seconds 2
+              $process.Refresh()
+              if ($process.HasExited) { throw "MediaGrabber exited during startup: $($process.ExitCode)" }
+              if (Test-Path "$env:LOCALAPPDATA/MediaGrabber/startup-error.log") {
+                Get-Content "$env:LOCALAPPDATA/MediaGrabber/startup-error.log"
+                throw "MediaGrabber reported a startup error"
+              }
+            } until ($process.MainWindowHandle -ne 0 -or (Get-Date) -ge $deadline)
+            if ($process.MainWindowHandle -eq 0) { throw "MediaGrabber did not open a window" }
+            Start-Sleep -Seconds 5
+            $process.Refresh()
+            if ($process.HasExited) { throw "MediaGrabber exited after opening" }
+            if (Test-Path "$env:LOCALAPPDATA/MediaGrabber/startup-error.log") {
+              Get-Content "$env:LOCALAPPDATA/MediaGrabber/startup-error.log"
+              throw "MediaGrabber reported an initialization error"
+            }
+          } finally {
+            if (!$process.HasExited) { Stop-Process -Id $process.Id -Force }
+          }
+
       - name: Upload Dev build artifact
         uses: actions/upload-artifact@v4
         with:
