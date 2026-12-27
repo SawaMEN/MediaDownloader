@@ -12,6 +12,7 @@ namespace MediaGrabber.Services;
 public sealed partial class YtDlpService
 {
     private readonly ToolManagerService _toolManager;
+    private readonly VetroffProxyService _vetroffProxy;
 
     [GeneratedRegex(@"\[download\]\s+(\d+(?:\.\d+)?)%", RegexOptions.IgnoreCase)]
     private static partial Regex FallbackProgressRegex();
@@ -19,9 +20,10 @@ public sealed partial class YtDlpService
     [GeneratedRegex(@"(\d+(?:\.\d+)?)")]
     private static partial Regex NumberRegex();
 
-    public YtDlpService(ToolManagerService toolManager)
+    public YtDlpService(ToolManagerService toolManager, VetroffProxyService vetroffProxy)
     {
         _toolManager = toolManager;
+        _vetroffProxy = vetroffProxy;
     }
 
     public async Task<VideoInfo> FetchVideoInfoAsync(
@@ -30,7 +32,7 @@ public sealed partial class YtDlpService
         CancellationToken ct = default)
     {
         var ytDlpPath = _toolManager.FindYtDlpPath()
-            ?? throw new InvalidOperationException("Не найден yt-dlp.exe. Нажмите «Установить движок» в левом нижнем углу.");
+            ?? throw new InvalidOperationException("Не найден yt-dlp.exe. Нажмите «Обновить / Установить» в левом нижнем углу.");
 
         var psi = CreateProcessStartInfo(ytDlpPath);
         psi.ArgumentList.Add("--dump-single-json");
@@ -39,7 +41,7 @@ public sealed partial class YtDlpService
         psi.ArgumentList.Add("--encoding");
         psi.ArgumentList.Add("utf-8");
 
-        AddCommonNetworkArgs(psi, settings);
+        AddCommonNetworkArgs(psi, parsedUrl.Platform, settings);
         psi.ArgumentList.Add(parsedUrl.NormalizedUrl);
 
         using var process = Process.Start(psi)
@@ -60,13 +62,95 @@ public sealed partial class YtDlpService
         return ParseVideoInfoJson(stdout, parsedUrl);
     }
 
+    public async Task<List<CatalogItem>> SearchYouTubeAsync(
+        string query,
+        int maxResults,
+        AppSettings settings,
+        CancellationToken ct = default)
+    {
+        var ytDlpPath = _toolManager.FindYtDlpPath()
+            ?? throw new InvalidOperationException("Для поиска по YouTube установите движок yt-dlp (кнопка слева внизу).");
+
+        var psi = CreateProcessStartInfo(ytDlpPath);
+        psi.ArgumentList.Add("--dump-single-json");
+        psi.ArgumentList.Add("--flat-playlist");
+        psi.ArgumentList.Add("--no-warnings");
+        psi.ArgumentList.Add("--encoding");
+        psi.ArgumentList.Add("utf-8");
+
+        AddCommonNetworkArgs(psi, VideoPlatform.YouTube, settings);
+        psi.ArgumentList.Add($"ytsearch{Math.Clamp(maxResults, 5, 25)}:{query}");
+
+        using var process = Process.Start(psi)
+            ?? throw new InvalidOperationException("Не удалось запустить yt-dlp.exe.");
+
+        using var reg = ct.Register(() => TryKillProcess(process));
+
+        var stdoutTask = process.StandardOutput.ReadToEndAsync(ct);
+        var stderrTask = process.StandardError.ReadToEndAsync(ct);
+
+        await process.WaitForExitAsync(ct);
+        var stdout = await stdoutTask;
+        var stderr = await stderrTask;
+
+        if (process.ExitCode != 0 || string.IsNullOrWhiteSpace(stdout))
+            throw new InvalidOperationException(TranslateError(stderr));
+
+        var results = new List<CatalogItem>();
+        using var doc = JsonDocument.Parse(stdout);
+        if (!doc.RootElement.TryGetProperty("entries", out var entries) || entries.ValueKind != JsonValueKind.Array)
+            return results;
+
+        foreach (var entry in entries.EnumerateArray())
+        {
+            var id = GetString(entry, "id");
+            var title = GetString(entry, "title");
+            if (string.IsNullOrWhiteSpace(id) || string.IsNullOrWhiteSpace(title))
+                continue;
+
+            var url = GetString(entry, "url");
+            if (string.IsNullOrWhiteSpace(url) || !url.StartsWith("http", StringComparison.OrdinalIgnoreCase))
+                url = $"https://www.youtube.com/watch?v={id}";
+
+            var channel = GetString(entry, "channel") ?? GetString(entry, "uploader") ?? "YouTube";
+            var thumb = $"https://i.ytimg.com/vi/{id}/hqdefault.jpg";
+
+            string durationText = string.Empty;
+            if (entry.TryGetProperty("duration", out var dProp) && dProp.ValueKind == JsonValueKind.Number)
+            {
+                var ts = TimeSpan.FromSeconds(dProp.GetDouble());
+                durationText = ts.TotalHours >= 1 ? ts.ToString(@"hh\:mm\:ss") : ts.ToString(@"mm\:ss");
+            }
+
+            string viewsText = string.Empty;
+            if (entry.TryGetProperty("view_count", out var vProp) && vProp.ValueKind == JsonValueKind.Number && vProp.TryGetInt64(out var vc))
+            {
+                viewsText = FormatViews(vc);
+            }
+
+            results.Add(new CatalogItem
+            {
+                Title = title,
+                Url = url,
+                Platform = VideoPlatform.YouTube,
+                Kind = DownloadKind.Video,
+                AuthorOrCategory = channel,
+                ThumbnailUrl = thumb,
+                DurationText = durationText,
+                ViewsText = viewsText
+            });
+        }
+
+        return results;
+    }
+
     public async Task DownloadAsync(
         DownloadItem item,
         AppSettings settings,
         CancellationToken ct)
     {
         var ytDlpPath = _toolManager.FindYtDlpPath()
-            ?? throw new InvalidOperationException("Не найден yt-dlp.exe. Установите движок в настройках.");
+            ?? throw new InvalidOperationException("Не найден yt-dlp.exe. Установите компоненты в настройках.");
 
         var ffmpegPath = _toolManager.FindFfmpegPath();
         var hasFfmpeg = ffmpegPath is not null;
@@ -91,7 +175,6 @@ public sealed partial class YtDlpService
             psi.ArgumentList.Add(Path.GetDirectoryName(ffmpegPath)!);
         }
 
-        // Structured progress & lifecycle hooks
         psi.ArgumentList.Add("--progress-template");
         psi.ArgumentList.Add("download:MG_PROG|%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s|%(progress._downloaded_bytes_str)s|%(progress._total_bytes_str)s|%(progress._total_bytes_estimate_str)s");
 
@@ -101,7 +184,6 @@ public sealed partial class YtDlpService
         psi.ArgumentList.Add("--print");
         psi.ArgumentList.Add("after_move:MG_FILE:%(filepath)s");
 
-        // Output path template
         var template = string.IsNullOrWhiteSpace(settings.FilenameTemplate)
             ? "%(title)s.%(ext)s"
             : settings.FilenameTemplate.Trim();
@@ -109,7 +191,7 @@ public sealed partial class YtDlpService
         psi.ArgumentList.Add(Path.Combine(item.DestinationFolder, template));
 
         AddFormatArguments(psi, item.Quality, item.Format, hasFfmpeg);
-        AddCommonNetworkArgs(psi, settings);
+        AddCommonNetworkArgs(psi, item.Platform, settings);
 
         psi.ArgumentList.Add(item.Url);
 
@@ -202,6 +284,35 @@ public sealed partial class YtDlpService
         });
     }
 
+    private void AddCommonNetworkArgs(ProcessStartInfo psi, VideoPlatform platform, AppSettings settings)
+    {
+        if (settings.CookieSource != BrowserCookieSource.None)
+        {
+            var browser = settings.CookieSource switch
+            {
+                BrowserCookieSource.Chrome => "chrome",
+                BrowserCookieSource.Edge => "edge",
+                BrowserCookieSource.Firefox => "firefox",
+                BrowserCookieSource.Opera => "opera",
+                BrowserCookieSource.Brave => "brave",
+                _ => string.Empty
+            };
+
+            if (!string.IsNullOrEmpty(browser))
+            {
+                psi.ArgumentList.Add("--cookies-from-browser");
+                psi.ArgumentList.Add(browser);
+            }
+        }
+
+        var effectiveProxy = _vetroffProxy.GetEffectiveProxy(platform, settings, useSocks5hForCli: true);
+        if (!string.IsNullOrWhiteSpace(effectiveProxy))
+        {
+            psi.ArgumentList.Add("--proxy");
+            psi.ArgumentList.Add(effectiveProxy);
+        }
+    }
+
     private static void HandleOutputLine(string line, DownloadItem item, ref string lastKnownFile)
     {
         if (string.IsNullOrWhiteSpace(line))
@@ -211,9 +322,7 @@ public sealed partial class YtDlpService
         {
             var title = line["MG_TITLE:".Length..].Trim();
             if (!string.IsNullOrWhiteSpace(title) && title != "NA")
-            {
                 RunOnUi(() => item.Title = title);
-            }
             return;
         }
 
@@ -261,8 +370,7 @@ public sealed partial class YtDlpService
 
         if (line.Contains("[Merger]", StringComparison.OrdinalIgnoreCase) ||
             line.Contains("[ExtractAudio]", StringComparison.OrdinalIgnoreCase) ||
-            line.Contains("[VideoRemuxer]", StringComparison.OrdinalIgnoreCase) ||
-            line.Contains("[EmbedThumbnail]", StringComparison.OrdinalIgnoreCase))
+            line.Contains("[VideoRemuxer]", StringComparison.OrdinalIgnoreCase))
         {
             RunOnUi(() =>
             {
@@ -270,16 +378,6 @@ public sealed partial class YtDlpService
                 item.StatusDetail = "Объединение видео и звука (FFmpeg)...";
                 item.Speed = string.Empty;
                 item.Eta = string.Empty;
-            });
-            return;
-        }
-
-        if (line.Contains("has already been downloaded", StringComparison.OrdinalIgnoreCase))
-        {
-            RunOnUi(() =>
-            {
-                item.Progress = 100;
-                item.StatusDetail = "Файл уже загружен";
             });
             return;
         }
@@ -325,21 +423,14 @@ public sealed partial class YtDlpService
 
         var heightFilter = maxHeight.HasValue ? $"[height<={maxHeight.Value}]" : string.Empty;
 
-        string formatSelector;
-        if (hasFfmpeg)
-        {
-            formatSelector = format switch
+        string formatSelector = hasFfmpeg
+            ? format switch
             {
                 OutputFormat.Mp4 => $"bv*{heightFilter}[ext=mp4]+ba[ext=m4a]/bv*{heightFilter}+ba/b{heightFilter}[ext=mp4]/b{heightFilter}/best",
                 OutputFormat.WebM => $"bv*{heightFilter}[ext=webm]+ba[ext=webm]/bv*{heightFilter}+ba/b{heightFilter}/best",
                 _ => $"bv*{heightFilter}+ba/b{heightFilter}/best"
-            };
-        }
-        else
-        {
-            // Without FFmpeg, prefer progressive single-stream formats so download succeeds cleanly
-            formatSelector = $"b{heightFilter}[ext=mp4]/b{heightFilter}/best";
-        }
+            }
+            : $"b{heightFilter}[ext=mp4]/b{heightFilter}/best";
 
         psi.ArgumentList.Add("-f");
         psi.ArgumentList.Add(formatSelector);
@@ -354,34 +445,6 @@ public sealed partial class YtDlpService
             };
             psi.ArgumentList.Add("--merge-output-format");
             psi.ArgumentList.Add(container);
-        }
-    }
-
-    private static void AddCommonNetworkArgs(ProcessStartInfo psi, AppSettings settings)
-    {
-        if (settings.CookieSource != BrowserCookieSource.None)
-        {
-            var browser = settings.CookieSource switch
-            {
-                BrowserCookieSource.Chrome => "chrome",
-                BrowserCookieSource.Edge => "edge",
-                BrowserCookieSource.Firefox => "firefox",
-                BrowserCookieSource.Opera => "opera",
-                BrowserCookieSource.Brave => "brave",
-                _ => string.Empty
-            };
-
-            if (!string.IsNullOrEmpty(browser))
-            {
-                psi.ArgumentList.Add("--cookies-from-browser");
-                psi.ArgumentList.Add(browser);
-            }
-        }
-
-        if (!string.IsNullOrWhiteSpace(settings.ProxyUrl))
-        {
-            psi.ArgumentList.Add("--proxy");
-            psi.ArgumentList.Add(settings.ProxyUrl.Trim());
         }
     }
 
@@ -420,29 +483,20 @@ public sealed partial class YtDlpService
         }
 
         long? viewCount = null;
-        if (root.TryGetProperty("view_count", out var viewsProp) && viewsProp.ValueKind == JsonValueKind.Number)
-        {
-            if (viewsProp.TryGetInt64(out var vc))
-                viewCount = vc;
-        }
+        if (root.TryGetProperty("view_count", out var viewsProp) && viewsProp.ValueKind == JsonValueKind.Number && viewsProp.TryGetInt64(out var vc))
+            viewCount = vc;
 
         int? maxHeight = null;
-        if (root.TryGetProperty("height", out var heightProp) && heightProp.ValueKind == JsonValueKind.Number)
-        {
-            if (heightProp.TryGetInt32(out var h))
-                maxHeight = h;
-        }
+        if (root.TryGetProperty("height", out var heightProp) && heightProp.ValueKind == JsonValueKind.Number && heightProp.TryGetInt32(out var h))
+            maxHeight = h;
 
         if (root.TryGetProperty("formats", out var formatsProp) && formatsProp.ValueKind == JsonValueKind.Array)
         {
             int bestH = maxHeight ?? 0;
             foreach (var fmt in formatsProp.EnumerateArray())
             {
-                if (fmt.TryGetProperty("height", out var fh) && fh.ValueKind == JsonValueKind.Number && fh.TryGetInt32(out var hVal))
-                {
-                    if (hVal > bestH)
-                        bestH = hVal;
-                }
+                if (fmt.TryGetProperty("height", out var fh) && fh.ValueKind == JsonValueKind.Number && fh.TryGetInt32(out var hVal) && hVal > bestH)
+                    bestH = hVal;
             }
             if (bestH > 0)
                 maxHeight = bestH;
@@ -453,9 +507,7 @@ public sealed partial class YtDlpService
 
         int playlistCount = 0;
         if (root.TryGetProperty("playlist_count", out var plc) && plc.ValueKind == JsonValueKind.Number)
-        {
             plc.TryGetInt32(out playlistCount);
-        }
 
         return new VideoInfo
         {
@@ -474,11 +526,16 @@ public sealed partial class YtDlpService
     }
 
     private static string? GetString(JsonElement element, string propertyName)
+        => element.TryGetProperty(propertyName, out var prop) && prop.ValueKind == JsonValueKind.String
+            ? prop.GetString()
+            : null;
+
+    private static string FormatViews(long views) => views switch
     {
-        if (element.TryGetProperty(propertyName, out var prop) && prop.ValueKind == JsonValueKind.String)
-            return prop.GetString();
-        return null;
-    }
+        >= 1_000_000 => $"{views / 1_000_000.0:0.#}M просм.",
+        >= 1_000 => $"{views / 1_000.0:0.#}K просм.",
+        _ => $"{views} просм."
+    };
 
     private static double? ParsePercent(string raw)
     {
@@ -491,20 +548,18 @@ public sealed partial class YtDlpService
     private static string CleanField(string raw)
     {
         var trimmed = raw.Trim();
-        if (string.IsNullOrEmpty(trimmed) ||
-            trimmed.Equals("NA", StringComparison.OrdinalIgnoreCase) ||
-            trimmed.Equals("N/A", StringComparison.OrdinalIgnoreCase) ||
-            trimmed.Equals("Unknown", StringComparison.OrdinalIgnoreCase))
-        {
-            return string.Empty;
-        }
-        return trimmed;
+        return string.IsNullOrEmpty(trimmed) ||
+               trimmed.Equals("NA", StringComparison.OrdinalIgnoreCase) ||
+               trimmed.Equals("N/A", StringComparison.OrdinalIgnoreCase) ||
+               trimmed.Equals("Unknown", StringComparison.OrdinalIgnoreCase)
+            ? string.Empty
+            : trimmed;
     }
 
     private static string TranslateError(string stderr)
     {
         if (string.IsNullOrWhiteSpace(stderr))
-            return "Не удалось загрузить видео. Проверьте ссылку и подключение к сети.";
+            return "Не удалось загрузить видео. Проверьте ссылку и подключение (для YouTube включите VetrOFF Proxy).";
 
         var lower = stderr.ToLowerInvariant();
         if (lower.Contains("sign in") || lower.Contains("cookies") || lower.Contains("confirm your age") || lower.Contains("private video") || lower.Contains("access denied"))
@@ -514,7 +569,7 @@ public sealed partial class YtDlpService
             return "Требуется FFmpeg для объединения видео и звука. Установите компоненты в Настройках.";
 
         if (lower.Contains("unable to download webpage") || lower.Contains("timed out") || lower.Contains("connection") || lower.Contains("getaddrinfo"))
-            return "Ошибка сети или сервис недоступен. Проверьте интернет или укажите прокси в Настройках.";
+            return "Сервис недоступен напрямую. Включите VetrOFF Proxy в Настройках (для YouTube из РФ).";
 
         if (lower.Contains("unsupported url"))
             return "Эта ссылка не поддерживается или не содержит видео.";
@@ -539,7 +594,7 @@ public sealed partial class YtDlpService
         }
         catch
         {
-            // Ignore already exited processes
+            // ignore
         }
     }
 

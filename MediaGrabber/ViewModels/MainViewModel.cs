@@ -15,16 +15,22 @@ public sealed class MainViewModel : ObservableObject
 {
     private readonly SettingsService _settingsService;
     private readonly ToolManagerService _toolManager;
+    private readonly VetroffProxyService _vetroffProxy;
     private readonly YtDlpService _ytDlpService;
+    private readonly Aria2TorrentService _aria2Service;
+    private readonly DirectFileDownloadService _directFileService;
+    private readonly CatalogSearchService _catalogSearchService;
     private readonly AppSettings _settings;
 
     private CancellationTokenSource? _analyzeCts;
+    private CancellationTokenSource? _catalogCts;
     private CancellationTokenSource? _toastCts;
     private string _lastAutoPastedClipboard = string.Empty;
 
     private NavigationTab _activeTab = NavigationTab.Downloader;
     private string _urlInput = string.Empty;
     private VideoPlatform _detectedPlatform = VideoPlatform.Unknown;
+    private DownloadKind _detectedKind = DownloadKind.Video;
     private string _parsedHint = string.Empty;
     private bool _isUrlValid;
     private bool _looksLikePlaylist;
@@ -37,13 +43,29 @@ public sealed class MainViewModel : ObservableObject
     private VideoQuality _selectedQuality;
     private OutputFormat _selectedFormat;
 
+    // Catalog state
+    private string _catalogQuery = string.Empty;
+    private CatalogSourceFilter _catalogFilter = CatalogSourceFilter.All;
+    private bool _isSearchingCatalog;
+    private string _catalogWarning = string.Empty;
+    private bool _hasSearchedCatalog;
+
+    // VetrOFF Proxy state
+    private VetroffProfileInfo _vetroffProfile = new() { IsValid = false, ErrorMessage = "Ссылка не задана" };
+    private bool _isVetroffBusy;
+    private string _vetroffTestResult = string.Empty;
+
+    // Tools state
     private bool _isYtDlpInstalled;
     private bool _isFfmpegInstalled;
+    private bool _isAria2Installed;
+    private bool _isVetroffExeInstalled;
     private string _ytDlpVersion = "Не установлен";
     private bool _isInstallingTools;
     private double _toolsInstallProgress;
     private string _toolsInstallStatus = string.Empty;
 
+    // History & Toast
     private string _historySearchQuery = string.Empty;
     private string _toastMessage = string.Empty;
     private bool _isToastVisible;
@@ -53,11 +75,29 @@ public sealed class MainViewModel : ObservableObject
     {
         _settingsService = new SettingsService();
         _toolManager = new ToolManagerService();
-        _ytDlpService = new YtDlpService(_toolManager);
+        _vetroffProxy = new VetroffProxyService(_toolManager);
+        _ytDlpService = new YtDlpService(_toolManager, _vetroffProxy);
+        _aria2Service = new Aria2TorrentService(_toolManager, _vetroffProxy);
+        _directFileService = new DirectFileDownloadService(_vetroffProxy);
+        _catalogSearchService = new CatalogSearchService(_ytDlpService, _vetroffProxy);
         _settings = _settingsService.LoadSettings();
 
         _selectedQuality = _settings.DefaultQuality;
         _selectedFormat = _settings.DefaultFormat;
+        _vetroffProfile = VetroffLinkParser.Parse(_settings.VetroffLink);
+
+        _vetroffProxy.StateChanged += () =>
+        {
+            Application.Current?.Dispatcher.InvokeAsync(() =>
+            {
+                OnPropertyChanged(nameof(IsVetroffConnected));
+                OnPropertyChanged(nameof(VetroffStatusLabel));
+                OnPropertyChanged(nameof(VetroffToggleButtonText));
+                OnPropertyChanged(nameof(VetroffLogLine));
+                OnPropertyChanged(nameof(ShowCatalogVpnHint));
+                RelayCommand.RaiseCanExecuteChanged();
+            });
+        };
 
         Downloads = new ObservableCollection<DownloadItem>();
         Downloads.CollectionChanged += (_, _) =>
@@ -65,6 +105,9 @@ public sealed class MainViewModel : ObservableObject
             OnPropertyChanged(nameof(DownloadsCount));
             OnPropertyChanged(nameof(ActiveDownloadsCount));
         };
+
+        CatalogResults = new ObservableCollection<CatalogItem>();
+        CatalogResults.CollectionChanged += (_, _) => OnPropertyChanged(nameof(CatalogResultsCount));
 
         History = new ObservableCollection<HistoryEntry>(_settingsService.LoadHistory());
         History.CollectionChanged += (_, _) => OnPropertyChanged(nameof(HistoryCount));
@@ -109,13 +152,20 @@ public sealed class MainViewModel : ObservableObject
             new("%(upload_date)s - %(title)s.%(ext)s", "Дата - Название видео.mp4")
         ];
 
+        VetroffRouteOptions =
+        [
+            new(VetroffRouteMode.SmartRfBypass, "Умный (YouTube и NNM-Club через VPN, ВК и Rutube напрямую)"),
+            new(VetroffRouteMode.AllTraffic, "Весь трафик через VetrOFF Proxy")
+        ];
+
         ConcurrentOptions = [1, 2, 3, 4];
 
-        // Commands
+        // Downloader Commands
         PasteUrlCommand = new RelayCommand(PasteFromClipboard);
+        OpenTorrentFileCommand = new RelayCommand(BrowseLocalTorrentFile);
         ClearUrlCommand = new RelayCommand(ClearUrlInput);
-        AnalyzeUrlCommand = new AsyncRelayCommand(AnalyzeCurrentUrlAsync, () => IsUrlValid && !IsAnalyzing);
-        StartDownloadCommand = new AsyncRelayCommand(StartDownloadAsync, () => IsUrlValid);
+        AnalyzeUrlCommand = new AsyncRelayCommand(AnalyzeCurrentUrlAsync, () => IsUrlValid && DetectedKind == DownloadKind.Video && !IsAnalyzing);
+        StartDownloadCommand = new AsyncRelayCommand(StartDownloadFromInputAsync, () => IsUrlValid);
 
         CancelDownloadCommand = new RelayCommand(p => { if (p is DownloadItem item) CancelDownload(item); });
         RetryDownloadCommand = new RelayCommand(p => { if (p is DownloadItem item) RetryDownload(item); });
@@ -124,6 +174,7 @@ public sealed class MainViewModel : ObservableObject
 
         OpenFileCommand = new RelayCommand(p => { if (p is string path) OpenFile(path); });
         OpenInExplorerCommand = new RelayCommand(p => { if (p is string path) OpenInExplorer(path); });
+        OpenUrlInBrowserCommand = new RelayCommand(p => { if (p is string url) OpenUrlInBrowser(url); });
         OpenDownloadFolderCommand = new RelayCommand(p =>
         {
             if (p is DownloadItem item)
@@ -135,13 +186,37 @@ public sealed class MainViewModel : ObservableObject
             }
         });
 
+        // Catalog Commands
+        SearchCatalogCommand = new AsyncRelayCommand(SearchCatalogAsync, () => !string.IsNullOrWhiteSpace(CatalogQuery) && !IsSearchingCatalog);
+        DownloadCatalogItemCommand = new AsyncRelayCommand(p => p is CatalogItem item ? DownloadFromCatalogAsync(item) : Task.CompletedTask);
+        SendCatalogItemToDownloaderCommand = new RelayCommand(p =>
+        {
+            if (p is CatalogItem item)
+            {
+                ActiveTab = NavigationTab.Downloader;
+                UrlInput = item.Url;
+                if (item.Kind == DownloadKind.Video && IsYtDlpInstalled)
+                    _ = AnalyzeCurrentUrlAsync();
+            }
+        });
+
+        // VetrOFF Proxy Commands
+        ToggleVetroffCommand = new AsyncRelayCommand(ToggleVetroffAsync, () => !IsVetroffBusy);
+        PasteVetroffLinkCommand = new RelayCommand(PasteVetroffLink);
+        ImportVetroffFileCommand = new RelayCommand(ImportVetroffLinkFromFile);
+        ClearVetroffLinkCommand = new RelayCommand(ClearVetroffLink);
+        TestVetroffConnectionCommand = new AsyncRelayCommand(TestVetroffConnectionAsync, () => IsVetroffConnected && !IsVetroffBusy);
+        BrowseVetroffExeCommand = new RelayCommand(BrowseCustomVetroffExe);
+
+        // History Commands
         DownloadAgainCommand = new RelayCommand(p =>
         {
             if (p is HistoryEntry entry)
             {
                 ActiveTab = NavigationTab.Downloader;
                 UrlInput = entry.Url;
-                _ = AnalyzeCurrentUrlAsync();
+                if (DetectedKind == DownloadKind.Video && IsYtDlpInstalled)
+                    _ = AnalyzeCurrentUrlAsync();
             }
         });
 
@@ -161,6 +236,7 @@ public sealed class MainViewModel : ObservableObject
             ShowToast("История загрузок очищена");
         });
 
+        // Settings Commands
         BrowseDefaultFolderCommand = new RelayCommand(BrowseDefaultFolder);
         OpenDefaultFolderCommand = new RelayCommand(() => OpenFolder(DefaultDownloadFolder));
         OpenToolsFolderCommand = new RelayCommand(() => OpenFolder(_toolManager.ToolsDirectory));
@@ -175,6 +251,7 @@ public sealed class MainViewModel : ObservableObject
 
     // ==================== Collections & Options ====================
     public ObservableCollection<DownloadItem> Downloads { get; }
+    public ObservableCollection<CatalogItem> CatalogResults { get; }
     public ObservableCollection<HistoryEntry> History { get; }
     public ICollectionView FilteredHistory { get; }
 
@@ -182,10 +259,12 @@ public sealed class MainViewModel : ObservableObject
     public List<NamedOption<OutputFormat>> FormatOptions { get; }
     public List<NamedOption<BrowserCookieSource>> CookieOptions { get; }
     public List<NamedOption<string>> FilenameTemplateOptions { get; }
+    public List<NamedOption<VetroffRouteMode>> VetroffRouteOptions { get; }
     public List<int> ConcurrentOptions { get; }
 
     public int DownloadsCount => Downloads.Count;
     public int ActiveDownloadsCount => Downloads.Count(d => d.IsActive);
+    public int CatalogResultsCount => CatalogResults.Count;
     public int HistoryCount => History.Count;
 
     // ==================== Navigation ====================
@@ -215,6 +294,18 @@ public sealed class MainViewModel : ObservableObject
         private set => SetProperty(ref _detectedPlatform, value);
     }
 
+    public DownloadKind DetectedKind
+    {
+        get => _detectedKind;
+        private set
+        {
+            if (SetProperty(ref _detectedKind, value))
+                OnPropertyChanged(nameof(IsVideoUrlSelected));
+        }
+    }
+
+    public bool IsVideoUrlSelected => !IsUrlValid || DetectedKind == DownloadKind.Video;
+
     public string ParsedHint
     {
         get => _parsedHint;
@@ -224,7 +315,11 @@ public sealed class MainViewModel : ObservableObject
     public bool IsUrlValid
     {
         get => _isUrlValid;
-        private set => SetProperty(ref _isUrlValid, value);
+        private set
+        {
+            if (SetProperty(ref _isUrlValid, value))
+                OnPropertyChanged(nameof(IsVideoUrlSelected));
+        }
     }
 
     public bool LooksLikePlaylist
@@ -301,6 +396,180 @@ public sealed class MainViewModel : ObservableObject
                 }
             }
         }
+    }
+
+    // ==================== Catalog Properties ====================
+    public string CatalogQuery
+    {
+        get => _catalogQuery;
+        set
+        {
+            if (SetProperty(ref _catalogQuery, value))
+                RelayCommand.RaiseCanExecuteChanged();
+        }
+    }
+
+    public CatalogSourceFilter CatalogFilter
+    {
+        get => _catalogFilter;
+        set
+        {
+            if (SetProperty(ref _catalogFilter, value))
+            {
+                OnPropertyChanged(nameof(ShowCatalogVpnHint));
+                if (!string.IsNullOrWhiteSpace(CatalogQuery) && _hasSearchedCatalog)
+                    _ = SearchCatalogAsync();
+            }
+        }
+    }
+
+    public bool IsSearchingCatalog
+    {
+        get => _isSearchingCatalog;
+        private set
+        {
+            if (SetProperty(ref _isSearchingCatalog, value))
+                RelayCommand.RaiseCanExecuteChanged();
+        }
+    }
+
+    public string CatalogWarning
+    {
+        get => _catalogWarning;
+        private set => SetProperty(ref _catalogWarning, value);
+    }
+
+    public bool HasSearchedCatalog
+    {
+        get => _hasSearchedCatalog;
+        private set => SetProperty(ref _hasSearchedCatalog, value);
+    }
+
+    public bool ShowCatalogVpnHint =>
+        !IsVetroffConnected &&
+        CatalogFilter is CatalogSourceFilter.All or CatalogSourceFilter.YouTube or CatalogSourceFilter.NnmClub;
+
+    // ==================== VetrOFF Proxy Properties ====================
+    public string VetroffLink
+    {
+        get => _settings.VetroffLink;
+        set
+        {
+            var cleaned = value?.Trim() ?? string.Empty;
+            if (_settings.VetroffLink != cleaned)
+            {
+                _settings.VetroffLink = cleaned;
+                VetroffProfile = VetroffLinkParser.Parse(cleaned);
+                VetroffTestResult = string.Empty;
+                OnPropertyChanged();
+                OnPropertyChanged(nameof(VetroffStatusLabel));
+                _settingsService.SaveSettings(_settings);
+            }
+        }
+    }
+
+    public VetroffProfileInfo VetroffProfile
+    {
+        get => _vetroffProfile;
+        private set => SetProperty(ref _vetroffProfile, value);
+    }
+
+    public int VetroffLocalPort
+    {
+        get => _settings.VetroffLocalPort;
+        set
+        {
+            var clamped = Math.Clamp(value, 1025, 65000);
+            if (_settings.VetroffLocalPort != clamped)
+            {
+                _settings.VetroffLocalPort = clamped;
+                OnPropertyChanged();
+                _settingsService.SaveSettings(_settings);
+            }
+        }
+    }
+
+    public VetroffRouteMode VetroffRouteMode
+    {
+        get => _settings.VetroffRouteMode;
+        set
+        {
+            if (_settings.VetroffRouteMode != value)
+            {
+                _settings.VetroffRouteMode = value;
+                OnPropertyChanged();
+                _settingsService.SaveSettings(_settings);
+            }
+        }
+    }
+
+    public bool VetroffAutoConnect
+    {
+        get => _settings.VetroffAutoConnect;
+        set
+        {
+            if (_settings.VetroffAutoConnect != value)
+            {
+                _settings.VetroffAutoConnect = value;
+                OnPropertyChanged();
+                _settingsService.SaveSettings(_settings);
+            }
+        }
+    }
+
+    public string CustomVetroffExePath
+    {
+        get => _settings.CustomVetroffExePath;
+        set
+        {
+            if (_settings.CustomVetroffExePath != value)
+            {
+                _settings.CustomVetroffExePath = value;
+                OnPropertyChanged();
+                RefreshToolStatus();
+                _settingsService.SaveSettings(_settings);
+            }
+        }
+    }
+
+    public bool IsVetroffConnected => _vetroffProxy.IsConnected;
+
+    public bool IsVetroffBusy
+    {
+        get => _isVetroffBusy;
+        private set
+        {
+            if (SetProperty(ref _isVetroffBusy, value))
+            {
+                OnPropertyChanged(nameof(VetroffStatusLabel));
+                OnPropertyChanged(nameof(VetroffToggleButtonText));
+                RelayCommand.RaiseCanExecuteChanged();
+            }
+        }
+    }
+
+    public string VetroffStatusLabel => IsVetroffBusy
+        ? "Подключение VetrOFF..."
+        : IsVetroffConnected
+            ? $"VetrOFF активен (:{VetroffLocalPort})"
+            : VetroffProfile.IsValid
+                ? "VetrOFF готов (выкл.)"
+                : "VetrOFF не настроен";
+
+    public string VetroffToggleButtonText => IsVetroffBusy
+        ? "Запуск..."
+        : IsVetroffConnected
+            ? "Отключить VPN"
+            : VetroffProfile.IsValid
+                ? "Подключить VPN"
+                : "Импортировать ссылку";
+
+    public string VetroffLogLine => _vetroffProxy.LastLogLine;
+
+    public string VetroffTestResult
+    {
+        get => _vetroffTestResult;
+        private set => SetProperty(ref _vetroffTestResult, value);
     }
 
     // ==================== Settings Properties ====================
@@ -457,6 +726,20 @@ public sealed class MainViewModel : ObservableObject
         }
     }
 
+    public string NnmClubCookie
+    {
+        get => _settings.NnmClubCookie;
+        set
+        {
+            if (_settings.NnmClubCookie != value)
+            {
+                _settings.NnmClubCookie = value;
+                OnPropertyChanged();
+                _settingsService.SaveSettings(_settings);
+            }
+        }
+    }
+
     // ==================== Engine / Tools Status ====================
     public bool IsYtDlpInstalled
     {
@@ -484,21 +767,47 @@ public sealed class MainViewModel : ObservableObject
         }
     }
 
-    public bool AreToolsReady => IsYtDlpInstalled && IsFfmpegInstalled;
+    public bool IsAria2Installed
+    {
+        get => _isAria2Installed;
+        private set
+        {
+            if (SetProperty(ref _isAria2Installed, value))
+            {
+                OnPropertyChanged(nameof(AreToolsReady));
+                OnPropertyChanged(nameof(EngineStatusLabel));
+            }
+        }
+    }
+
+    public bool IsVetroffExeInstalled
+    {
+        get => _isVetroffExeInstalled;
+        private set
+        {
+            if (SetProperty(ref _isVetroffExeInstalled, value))
+            {
+                OnPropertyChanged(nameof(AreToolsReady));
+                OnPropertyChanged(nameof(EngineStatusLabel));
+            }
+        }
+    }
+
+    public bool AreToolsReady => IsYtDlpInstalled && IsFfmpegInstalled && IsAria2Installed;
 
     public string EngineStatusLabel => AreToolsReady
-        ? "Движок готов"
-        : IsYtDlpInstalled
-            ? "Нет FFmpeg (нажмите)"
-            : "Установить движок";
+        ? "Все движки готовы"
+        : !IsYtDlpInstalled
+            ? "Установить движки"
+            : !IsAria2Installed
+                ? "Доустановить aria2c"
+                : "Доустановить FFmpeg";
 
     public string YtDlpVersion
     {
         get => _ytDlpVersion;
         private set => SetProperty(ref _ytDlpVersion, value);
     }
-
-    public string ToolsDirectory => _toolManager.ToolsDirectory;
 
     public bool IsInstallingTools
     {
@@ -553,6 +862,7 @@ public sealed class MainViewModel : ObservableObject
 
     // ==================== Commands ====================
     public ICommand PasteUrlCommand { get; }
+    public ICommand OpenTorrentFileCommand { get; }
     public ICommand ClearUrlCommand { get; }
     public ICommand AnalyzeUrlCommand { get; }
     public ICommand StartDownloadCommand { get; }
@@ -562,7 +872,20 @@ public sealed class MainViewModel : ObservableObject
     public ICommand ClearFinishedDownloadsCommand { get; }
     public ICommand OpenFileCommand { get; }
     public ICommand OpenInExplorerCommand { get; }
+    public ICommand OpenUrlInBrowserCommand { get; }
     public ICommand OpenDownloadFolderCommand { get; }
+
+    public ICommand SearchCatalogCommand { get; }
+    public ICommand DownloadCatalogItemCommand { get; }
+    public ICommand SendCatalogItemToDownloaderCommand { get; }
+
+    public ICommand ToggleVetroffCommand { get; }
+    public ICommand PasteVetroffLinkCommand { get; }
+    public ICommand ImportVetroffFileCommand { get; }
+    public ICommand ClearVetroffLinkCommand { get; }
+    public ICommand TestVetroffConnectionCommand { get; }
+    public ICommand BrowseVetroffExeCommand { get; }
+
     public ICommand DownloadAgainCommand { get; }
     public ICommand DeleteHistoryEntryCommand { get; }
     public ICommand ClearHistoryCommand { get; }
@@ -581,6 +904,11 @@ public sealed class MainViewModel : ObservableObject
             var version = await _toolManager.GetYtDlpVersionAsync();
             if (!string.IsNullOrWhiteSpace(version))
                 YtDlpVersion = version;
+        }
+
+        if (_settings.VetroffAutoConnect && _settings.VetroffEnabled && VetroffProfile.IsValid && IsVetroffExeInstalled)
+        {
+            await ConnectVetroffInternalAsync(silentError: true);
         }
     }
 
@@ -606,13 +934,13 @@ public sealed class MainViewModel : ObservableObject
                 _lastAutoPastedClipboard = text;
                 UrlInput = text;
                 ShowToast("Ссылка подставлена из буфера обмена");
-                if (IsYtDlpInstalled)
+                if (DetectedKind == DownloadKind.Video && IsYtDlpInstalled)
                     _ = AnalyzeCurrentUrlAsync();
             }
         }
         catch
         {
-            // Clipboard may be locked by another application
+            // Clipboard locked
         }
     }
 
@@ -623,27 +951,253 @@ public sealed class MainViewModel : ObservableObject
 
         ActiveTab = NavigationTab.Downloader;
         UrlInput = text.Trim();
-        if (IsUrlValid && IsYtDlpInstalled)
+        if (IsUrlValid && DetectedKind == DownloadKind.Video && IsYtDlpInstalled)
             _ = AnalyzeCurrentUrlAsync();
+    }
+
+    public void HandleDroppedFiles(string[] files)
+    {
+        var torrent = files.FirstOrDefault(f => f.EndsWith(".torrent", StringComparison.OrdinalIgnoreCase));
+        if (!string.IsNullOrWhiteSpace(torrent))
+        {
+            ActiveTab = NavigationTab.Downloader;
+            UrlInput = torrent;
+            ShowToast("Загружен .torrent файл — нажмите «Скачать»");
+        }
     }
 
     public void Shutdown()
     {
         _analyzeCts?.Cancel();
+        _catalogCts?.Cancel();
         foreach (var item in Downloads.Where(d => d.IsActive))
         {
             item.CancellationTokenSource?.Cancel();
         }
+        _vetroffProxy.Dispose();
         _settingsService.SaveSettings(_settings);
         _settingsService.SaveHistory(History);
     }
 
-    // ==================== Internal Logic ====================
+    // ==================== VetrOFF Proxy Logic ====================
+    private async Task ToggleVetroffAsync()
+    {
+        if (IsVetroffConnected)
+        {
+            _vetroffProxy.Stop();
+            _settings.VetroffEnabled = false;
+            _settingsService.SaveSettings(_settings);
+            ShowToast("VetrOFF Proxy отключён");
+            return;
+        }
+
+        if (!VetroffProfile.IsValid)
+        {
+            ActiveTab = NavigationTab.Settings;
+            ShowToast("Вставьте ссылку vetroff:// в разделе Настройки", isError: true);
+            return;
+        }
+
+        if (!IsVetroffExeInstalled)
+        {
+            var answer = MessageBox.Show(
+                "Компонент vetroff.exe ещё не установлен. Скачать и установить автоматически?",
+                "Установка VetrOFF Proxy",
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Question);
+
+            if (answer == MessageBoxResult.Yes)
+            {
+                await InstallOrUpdateToolsAsync(forceUpdateYtDlp: false);
+                RefreshToolStatus();
+                if (!IsVetroffExeInstalled)
+                {
+                    ShowToast("Не удалось скачать vetroff.exe. Укажите путь к файлу вручную в Настройках.", isError: true);
+                    return;
+                }
+            }
+            else
+            {
+                return;
+            }
+        }
+
+        await ConnectVetroffInternalAsync(silentError: false);
+    }
+
+    private async Task ConnectVetroffInternalAsync(bool silentError)
+    {
+        IsVetroffBusy = true;
+        VetroffTestResult = string.Empty;
+        try
+        {
+            await _vetroffProxy.StartAsync(_settings);
+            _settings.VetroffEnabled = true;
+            _settingsService.SaveSettings(_settings);
+            ShowToast($"VetrOFF Proxy подключён (SOCKS5 127.0.0.1:{VetroffLocalPort})");
+        }
+        catch (Exception ex)
+        {
+            _settings.VetroffEnabled = false;
+            _settingsService.SaveSettings(_settings);
+            if (!silentError)
+                ShowToast(Truncate(ex.Message, 90), isError: true);
+        }
+        finally
+        {
+            IsVetroffBusy = false;
+            OnPropertyChanged(nameof(VetroffLogLine));
+        }
+    }
+
+    private void PasteVetroffLink()
+    {
+        try
+        {
+            if (Clipboard.ContainsText())
+            {
+                var raw = Clipboard.GetText().Trim();
+                var extracted = VetroffLinkParser.ExtractLink(raw);
+                VetroffLink = extracted;
+                if (VetroffProfile.IsValid)
+                    ShowToast($"Профиль VetrOFF импортирован ({VetroffProfile.PrimaryServer})");
+                else
+                    ShowToast(VetroffProfile.ErrorMessage, isError: true);
+            }
+        }
+        catch
+        {
+            ShowToast("Не удалось прочитать буфер обмена", isError: true);
+        }
+    }
+
+    private void ImportVetroffLinkFromFile()
+    {
+        var dialog = new OpenFileDialog
+        {
+            Title = "Импорт ссылки VetrOFF Proxy",
+            Filter = "Файлы профиля VetrOFF (*.txt;*.link)|*.txt;*.link|Все файлы (*.*)|*.*"
+        };
+
+        if (dialog.ShowDialog() == true)
+        {
+            try
+            {
+                var content = File.ReadAllText(dialog.FileName);
+                var extracted = VetroffLinkParser.ExtractLink(content);
+                VetroffLink = extracted;
+                if (VetroffProfile.IsValid)
+                    ShowToast($"Импортирован профиль: {VetroffProfile.PrimaryServer}");
+                else
+                    ShowToast(VetroffProfile.ErrorMessage, isError: true);
+            }
+            catch (Exception ex)
+            {
+                ShowToast($"Ошибка чтения файла: {ex.Message}", isError: true);
+            }
+        }
+    }
+
+    private void ClearVetroffLink()
+    {
+        if (IsVetroffConnected)
+            _vetroffProxy.Stop();
+        _settings.VetroffEnabled = false;
+        VetroffLink = string.Empty;
+        ShowToast("Профиль VetrOFF очищен");
+    }
+
+    private async Task TestVetroffConnectionAsync()
+    {
+        VetroffTestResult = "Проверка доступа к YouTube через VetrOFF...";
+        var (ok, message) = await _vetroffProxy.TestConnectionAsync(_settings);
+        VetroffTestResult = message;
+        ShowToast(message, isError: !ok);
+    }
+
+    private void BrowseCustomVetroffExe()
+    {
+        var dialog = new OpenFileDialog
+        {
+            Title = "Выберите vetroff.exe",
+            Filter = "Исполняемые файлы (*.exe)|*.exe"
+        };
+
+        if (dialog.ShowDialog() == true)
+        {
+            CustomVetroffExePath = dialog.FileName;
+            ShowToast("Путь к vetroff.exe сохранён");
+        }
+    }
+
+    // ==================== Catalog Search Logic ====================
+    private async Task SearchCatalogAsync()
+    {
+        if (string.IsNullOrWhiteSpace(CatalogQuery))
+            return;
+
+        _catalogCts?.Cancel();
+        _catalogCts = new CancellationTokenSource();
+        var ct = _catalogCts.Token;
+
+        IsSearchingCatalog = true;
+        HasSearchedCatalog = true;
+        CatalogWarning = string.Empty;
+        CatalogResults.Clear();
+
+        try
+        {
+            var result = await _catalogSearchService.SearchAsync(CatalogQuery, CatalogFilter, _settings, ct);
+            if (ct.IsCancellationRequested)
+                return;
+
+            foreach (var item in result.Items)
+                CatalogResults.Add(item);
+
+            if (result.Warnings.Count > 0)
+                CatalogWarning = string.Join("  |  ", result.Warnings);
+            else if (result.Items.Count == 0)
+                CatalogWarning = "По вашему запросу ничего не найдено. Попробуйте изменить запрос или включить VetrOFF Proxy.";
+        }
+        catch (OperationCanceledException)
+        {
+            // Superseded
+        }
+        catch (Exception ex)
+        {
+            if (!ct.IsCancellationRequested)
+                CatalogWarning = ex.Message;
+        }
+        finally
+        {
+            if (!ct.IsCancellationRequested)
+                IsSearchingCatalog = false;
+        }
+    }
+
+    private async Task DownloadFromCatalogAsync(CatalogItem catalogItem)
+    {
+        var targetUrl = catalogItem.IsTorrent && !string.IsNullOrWhiteSpace(catalogItem.SecondaryUrl)
+            ? catalogItem.SecondaryUrl
+            : catalogItem.Url;
+
+        await QueueDownloadAsync(
+            url: targetUrl,
+            platform: catalogItem.Platform,
+            kind: catalogItem.Kind,
+            title: catalogItem.Title,
+            uploader: catalogItem.AuthorOrCategory,
+            thumbnailUrl: catalogItem.ThumbnailUrl,
+            downloadPlaylist: false);
+    }
+
+    // ==================== Downloader Logic ====================
     private void OnUrlInputChanged()
     {
         var parsed = UrlParserService.Parse(UrlInput);
         IsUrlValid = parsed.IsValid;
         DetectedPlatform = parsed.Platform;
+        DetectedKind = parsed.Kind;
         ParsedHint = parsed.HintText;
         LooksLikePlaylist = parsed.LooksLikePlaylist;
         if (!parsed.LooksLikePlaylist)
@@ -664,7 +1218,7 @@ public sealed class MainViewModel : ObservableObject
                 if (!string.IsNullOrWhiteSpace(text))
                 {
                     UrlInput = text;
-                    if (IsUrlValid && IsYtDlpInstalled)
+                    if (IsUrlValid && DetectedKind == DownloadKind.Video && IsYtDlpInstalled)
                         _ = AnalyzeCurrentUrlAsync();
                 }
             }
@@ -672,6 +1226,20 @@ public sealed class MainViewModel : ObservableObject
         catch
         {
             ShowToast("Не удалось прочитать буфер обмена", isError: true);
+        }
+    }
+
+    private void BrowseLocalTorrentFile()
+    {
+        var dialog = new OpenFileDialog
+        {
+            Title = "Выберите .torrent файл",
+            Filter = "Торрент-файлы (*.torrent)|*.torrent|Все файлы (*.*)|*.*"
+        };
+
+        if (dialog.ShowDialog() == true)
+        {
+            UrlInput = dialog.FileName;
         }
     }
 
@@ -687,12 +1255,12 @@ public sealed class MainViewModel : ObservableObject
     private async Task AnalyzeCurrentUrlAsync()
     {
         var parsed = UrlParserService.Parse(UrlInput);
-        if (!parsed.IsValid)
+        if (!parsed.IsValid || parsed.Kind != DownloadKind.Video)
             return;
 
         if (!IsYtDlpInstalled)
         {
-            ShowToast("Сначала установите движок yt-dlp (кнопка слева внизу)", isError: true);
+            ShowToast("Сначала установите компоненты (кнопка слева внизу)", isError: true);
             return;
         }
 
@@ -711,7 +1279,7 @@ public sealed class MainViewModel : ObservableObject
         }
         catch (OperationCanceledException)
         {
-            // Superseded by newer analysis request
+            // Superseded
         }
         catch (Exception ex)
         {
@@ -725,19 +1293,52 @@ public sealed class MainViewModel : ObservableObject
         }
     }
 
-    private async Task StartDownloadAsync()
+    private async Task StartDownloadFromInputAsync()
     {
         var parsed = UrlParserService.Parse(UrlInput);
         if (!parsed.IsValid)
         {
-            ShowToast("Вставьте корректную ссылку на видео", isError: true);
+            ShowToast("Вставьте корректную ссылку, magnet или .torrent", isError: true);
             return;
         }
 
-        if (!IsYtDlpInstalled)
+        var matchingPreview = PreviewInfo is not null && PreviewInfo.NormalizedUrl == parsed.NormalizedUrl
+            ? PreviewInfo
+            : null;
+
+        var title = matchingPreview?.Title
+                    ?? (!string.IsNullOrWhiteSpace(parsed.SuggestedTitle) ? parsed.SuggestedTitle : parsed.NormalizedUrl);
+
+        var started = await QueueDownloadAsync(
+            url: parsed.NormalizedUrl,
+            platform: parsed.Platform,
+            kind: parsed.Kind,
+            title: title,
+            uploader: matchingPreview?.Uploader ?? parsed.HintText,
+            thumbnailUrl: matchingPreview?.ThumbnailUrl ?? string.Empty,
+            downloadPlaylist: DownloadEntirePlaylist);
+
+        if (started)
+            ClearUrlInput();
+    }
+
+    private async Task<bool> QueueDownloadAsync(
+        string url,
+        VideoPlatform platform,
+        DownloadKind kind,
+        string title,
+        string uploader,
+        string thumbnailUrl,
+        bool downloadPlaylist)
+    {
+        bool needYtDlp = kind == DownloadKind.Video && !IsYtDlpInstalled;
+        bool needAria2 = kind == DownloadKind.Torrent && !IsAria2Installed;
+
+        if (needYtDlp || needAria2)
         {
+            var missingName = needAria2 ? "aria2c (для торрентов)" : "yt-dlp и FFmpeg (для видео)";
             var answer = MessageBox.Show(
-                "Для скачивания видео требуется установить движок yt-dlp и FFmpeg (~50 МБ).\nУстановить автоматически прямо сейчас?",
+                $"Для этой загрузки требуется установить {missingName}.\nУстановить компоненты автоматически прямо сейчас?",
                 "Установка компонентов",
                 MessageBoxButton.YesNo,
                 MessageBoxImage.Question);
@@ -745,21 +1346,22 @@ public sealed class MainViewModel : ObservableObject
             if (answer == MessageBoxResult.Yes)
             {
                 await InstallOrUpdateToolsAsync(forceUpdateYtDlp: false);
-                if (!IsYtDlpInstalled)
-                    return;
+                if ((kind == DownloadKind.Video && !IsYtDlpInstalled) ||
+                    (kind == DownloadKind.Torrent && !IsAria2Installed))
+                    return false;
             }
             else
             {
-                return;
+                return false;
             }
         }
 
         string? destinationFolder;
         if (SaveFolderMode == SaveFolderMode.AskEveryTime)
         {
-            destinationFolder = PickFolder("Куда сохранить видео?", _settings.LastUsedFolder);
+            destinationFolder = PickFolder("Куда сохранить загрузку?", _settings.LastUsedFolder);
             if (string.IsNullOrWhiteSpace(destinationFolder))
-                return;
+                return false;
 
             _settings.LastUsedFolder = destinationFolder;
             _settingsService.SaveSettings(_settings);
@@ -771,35 +1373,32 @@ public sealed class MainViewModel : ObservableObject
             {
                 destinationFolder = PickFolder("Выберите постоянную папку для загрузок", Environment.GetFolderPath(Environment.SpecialFolder.MyVideos));
                 if (string.IsNullOrWhiteSpace(destinationFolder))
-                    return;
+                    return false;
 
                 DefaultDownloadFolder = destinationFolder;
             }
         }
 
-        var matchingPreview = PreviewInfo is not null && PreviewInfo.NormalizedUrl == parsed.NormalizedUrl
-            ? PreviewInfo
-            : null;
-
         var item = new DownloadItem
         {
-            Url = parsed.NormalizedUrl,
-            Platform = parsed.Platform,
+            Url = url,
+            Platform = platform,
+            Kind = kind,
             Quality = SelectedQuality,
             Format = SelectedFormat,
             DestinationFolder = destinationFolder,
-            DownloadPlaylist = DownloadEntirePlaylist,
-            Title = matchingPreview?.Title ?? parsed.NormalizedUrl,
-            Uploader = matchingPreview?.Uploader ?? parsed.HintText,
-            ThumbnailUrl = matchingPreview?.ThumbnailUrl ?? string.Empty,
+            DownloadPlaylist = downloadPlaylist,
+            Title = string.IsNullOrWhiteSpace(title) ? url : title,
+            Uploader = uploader,
+            ThumbnailUrl = thumbnailUrl,
             Status = DownloadStatus.Queued,
             StatusDetail = "Ожидание очереди..."
         };
 
         Downloads.Insert(0, item);
-        ClearUrlInput();
-        ShowToast("Видео добавлено в очередь загрузок");
+        ShowToast($"Добавлено в загрузчик: {Truncate(item.Title, 44)}");
         ProcessDownloadQueue();
+        return true;
     }
 
     private void ProcessDownloadQueue()
@@ -811,7 +1410,6 @@ public sealed class MainViewModel : ObservableObject
         if (availableSlots <= 0)
             return;
 
-        // Start oldest queued items first
         var nextItems = Downloads
             .Where(d => d.Status == DownloadStatus.Queued)
             .Reverse()
@@ -835,7 +1433,18 @@ public sealed class MainViewModel : ObservableObject
 
         try
         {
-            await _ytDlpService.DownloadAsync(item, _settings, ct);
+            switch (item.Kind)
+            {
+                case DownloadKind.Torrent:
+                    await _aria2Service.DownloadTorrentAsync(item, _settings, ct);
+                    break;
+                case DownloadKind.DirectFile:
+                    await _directFileService.DownloadFileAsync(item, _settings, ct);
+                    break;
+                default:
+                    await _ytDlpService.DownloadAsync(item, _settings, ct);
+                    break;
+            }
 
             var entry = new HistoryEntry
             {
@@ -869,7 +1478,7 @@ public sealed class MainViewModel : ObservableObject
         }
         catch (Exception ex)
         {
-            ShowToast(Truncate(ex.Message, 80), isError: true);
+            ShowToast(Truncate(ex.Message, 85), isError: true);
         }
         finally
         {
@@ -960,13 +1569,13 @@ public sealed class MainViewModel : ObservableObject
 
         try
         {
-            await _toolManager.InstallOrUpdateToolsAsync(forceUpdateYtDlp, progress);
+            await _toolManager.InstallOrUpdateToolsAsync(forceUpdateYtDlp, CustomVetroffExePath, progress);
             RefreshToolStatus();
             var version = await _toolManager.GetYtDlpVersionAsync();
             if (!string.IsNullOrWhiteSpace(version))
                 YtDlpVersion = version;
 
-            ShowToast("Движок yt-dlp и FFmpeg успешно установлены!");
+            ShowToast("Компоненты успешно установлены и обновлены!");
         }
         catch (Exception ex)
         {
@@ -983,6 +1592,8 @@ public sealed class MainViewModel : ObservableObject
     {
         IsYtDlpInstalled = _toolManager.IsYtDlpAvailable;
         IsFfmpegInstalled = _toolManager.IsFfmpegAvailable;
+        IsAria2Installed = _toolManager.IsAria2Available;
+        IsVetroffExeInstalled = _toolManager.IsVetroffAvailable(CustomVetroffExePath);
         if (!IsYtDlpInstalled)
             YtDlpVersion = "Не установлен";
     }
@@ -1003,7 +1614,7 @@ public sealed class MainViewModel : ObservableObject
 
     private void OpenFile(string filePath)
     {
-        if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
+        if (string.IsNullOrWhiteSpace(filePath) || (!File.Exists(filePath) && !Directory.Exists(filePath)))
         {
             ShowToast("Файл был перемещён или удалён", isError: true);
             return;
@@ -1019,6 +1630,21 @@ public sealed class MainViewModel : ObservableObject
         }
     }
 
+    private void OpenUrlInBrowser(string url)
+    {
+        if (string.IsNullOrWhiteSpace(url))
+            return;
+
+        try
+        {
+            Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+        }
+        catch
+        {
+            ShowToast("Не удалось открыть ссылку", isError: true);
+        }
+    }
+
     private void OpenInExplorer(string filePath)
     {
         try
@@ -1029,6 +1655,10 @@ public sealed class MainViewModel : ObservableObject
                 {
                     UseShellExecute = true
                 });
+            }
+            else if (Directory.Exists(filePath))
+            {
+                OpenFolder(filePath);
             }
             else
             {
@@ -1073,13 +1703,13 @@ public sealed class MainViewModel : ObservableObject
 
         try
         {
-            await Task.Delay(3400, ct);
+            await Task.Delay(3500, ct);
             if (!ct.IsCancellationRequested)
                 IsToastVisible = false;
         }
         catch (TaskCanceledException)
         {
-            // Replaced by newer toast
+            // Replaced
         }
     }
 

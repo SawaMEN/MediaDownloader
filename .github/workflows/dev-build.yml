@@ -20,8 +20,29 @@ jobs:
     runs-on: windows-latest
 
     steps:
-      - name: Checkout repository
+      - name: Checkout MediaDownloader
         uses: actions/checkout@v4
+
+      - name: Checkout VetroffProxy (for built-in VPN client)
+        uses: actions/checkout@v4
+        with:
+          repository: SawaMEN/VetroffProxy
+          path: vetroff-src
+
+      - name: Setup Go (for vetroff.exe)
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: vetroff-src/go.mod
+          cache-dependency-path: vetroff-src/go.sum
+
+      - name: Build vetroff.exe (Windows x64)
+        shell: pwsh
+        working-directory: vetroff-src
+        run: |
+          $env:CGO_ENABLED = "0"
+          $env:GOOS = "windows"
+          $env:GOARCH = "amd64"
+          go build -trimpath -ldflags="-s -w" -o ../dist/vetroff.exe ./cmd/vetroff
 
       - name: Setup .NET 8 SDK
         uses: actions/setup-dotnet@v4
@@ -37,7 +58,7 @@ jobs:
       - name: Publish single-file Windows x64 executable
         shell: pwsh
         run: |
-          $version = "0.1.${{ github.run_number }}"
+          $version = "0.2.${{ github.run_number }}"
           dotnet publish MediaGrabber/MediaGrabber.csproj `
             -c Release `
             -r win-x64 `
@@ -51,7 +72,8 @@ jobs:
             -o ./dist/win-x64
 
           Copy-Item ./dist/win-x64/MediaGrabber.exe ./dist/MediaGrabber.exe
-          Compress-Archive -Path ./dist/win-x64/MediaGrabber.exe, ./README.md -DestinationPath ./dist/MediaGrabber-dev-win-x64.zip -Force
+          Copy-Item ./dist/vetroff.exe ./dist/win-x64/vetroff.exe
+          Compress-Archive -Path ./dist/win-x64/MediaGrabber.exe, ./dist/win-x64/vetroff.exe, ./README.md -DestinationPath ./dist/MediaGrabber-dev-win-x64.zip -Force
 
       - name: Upload Dev build artifact
         uses: actions/upload-artifact@v4
@@ -59,6 +81,7 @@ jobs:
           name: MediaGrabber-dev-win-x64
           path: |
             dist/MediaGrabber.exe
+            dist/vetroff.exe
             dist/MediaGrabber-dev-win-x64.zip
           retention-days: 14
 
@@ -74,10 +97,11 @@ jobs:
             "Автоматическая Dev-сборка Windows x64 из ветки ``$($env:GITHUB_REF_NAME)`` (коммит ``$shortSha``, сборка #$($env:GITHUB_RUN_NUMBER))."
             ""
             "### Файлы сборки"
-            "- **MediaGrabber.exe** — готовый одиночный исполняемый файл для Windows x64 (включает .NET runtime, установка не требуется)."
-            "- **MediaGrabber-dev-win-x64.zip** — архив с программой и инструкцией."
+            "- **MediaGrabber-dev-win-x64.zip** — полный архив с ``MediaGrabber.exe``, встроенным ``vetroff.exe`` (VetrOFF Proxy VPN) и инструкцией."
+            "- **MediaGrabber.exe** — автономный исполняемый файл для Windows x64 (включает .NET runtime)."
+            "- **vetroff.exe** — Windows-клиент VetrOFF Proxy (также скачивается автоматически из приложения)."
             ""
-            "> При первом запуске нажмите «Обновить / Установить» в левом нижнем углу окна, чтобы автоматически загрузить актуальные ``yt-dlp.exe`` и ``FFmpeg``."
+            "> При первом запуске нажмите «Обновить / Установить» в левом нижнем углу, чтобы загрузить ``yt-dlp.exe``, ``FFmpeg`` и ``aria2c.exe`` (торренты)."
           ) -join "`n"
 
           git config user.name "github-actions[bot]"
@@ -88,9 +112,9 @@ jobs:
             git tag -f $tag $env:GITHUB_SHA
             git push origin -f "refs/tags/$tag"
             gh release edit $tag --title $title --notes $notes --prerelease
-            gh release upload $tag ./dist/MediaGrabber.exe ./dist/MediaGrabber-dev-win-x64.zip --clobber
+            gh release upload $tag ./dist/MediaGrabber.exe ./dist/vetroff.exe ./dist/MediaGrabber-dev-win-x64.zip --clobber
           } else {
-            gh release create $tag ./dist/MediaGrabber.exe ./dist/MediaGrabber-dev-win-x64.zip `
+            gh release create $tag ./dist/MediaGrabber.exe ./dist/vetroff.exe ./dist/MediaGrabber-dev-win-x64.zip `
               --target $env:GITHUB_SHA `
               --title $title `
               --notes $notes `

@@ -91,6 +91,9 @@ public sealed class PlatformToBrushConverter : IValueConverter
     private static readonly SolidColorBrush YouTubeBrush = Freeze(new SolidColorBrush(Color.FromRgb(0xFF, 0x1E, 0x42)));
     private static readonly SolidColorBrush VkBrush = Freeze(new SolidColorBrush(Color.FromRgb(0x00, 0x77, 0xFF)));
     private static readonly SolidColorBrush RutubeBrush = Freeze(new SolidColorBrush(Color.FromRgb(0x00, 0xA1, 0xE7)));
+    private static readonly SolidColorBrush NnmClubBrush = Freeze(new SolidColorBrush(Color.FromRgb(0x10, 0xB9, 0x81)));
+    private static readonly SolidColorBrush TorrentBrush = Freeze(new SolidColorBrush(Color.FromRgb(0x05, 0x96, 0x69)));
+    private static readonly SolidColorBrush DirectBrush = Freeze(new SolidColorBrush(Color.FromRgb(0xF5, 0x9E, 0x0B)));
     private static readonly SolidColorBrush OtherBrush = Freeze(new SolidColorBrush(Color.FromRgb(0x8B, 0x5C, 0xF6)));
     private static readonly SolidColorBrush UnknownBrush = Freeze(new SolidColorBrush(Color.FromRgb(0x47, 0x55, 0x69)));
 
@@ -100,6 +103,9 @@ public sealed class PlatformToBrushConverter : IValueConverter
             VideoPlatform.YouTube => YouTubeBrush,
             VideoPlatform.VKontakte => VkBrush,
             VideoPlatform.Rutube => RutubeBrush,
+            VideoPlatform.NnmClub => NnmClubBrush,
+            VideoPlatform.Torrent => TorrentBrush,
+            VideoPlatform.DirectFile => DirectBrush,
             VideoPlatform.Other => OtherBrush,
             _ => UnknownBrush
         } : UnknownBrush;
@@ -122,6 +128,9 @@ public sealed class PlatformToNameConverter : IValueConverter
             VideoPlatform.YouTube => "YouTube",
             VideoPlatform.VKontakte => "ВКонтакте",
             VideoPlatform.Rutube => "Rutube",
+            VideoPlatform.NnmClub => "NNM-Club",
+            VideoPlatform.Torrent => "Торрент",
+            VideoPlatform.DirectFile => "Файл",
             VideoPlatform.Other => "Видео",
             _ => "Ссылка"
         } : string.Empty;

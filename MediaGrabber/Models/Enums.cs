@@ -3,6 +3,7 @@ namespace MediaGrabber.Models;
 public enum NavigationTab
 {
     Downloader,
+    Catalog,
     History,
     Settings
 }
@@ -13,7 +14,26 @@ public enum VideoPlatform
     YouTube,
     VKontakte,
     Rutube,
+    NnmClub,
+    Torrent,
+    DirectFile,
     Other
+}
+
+public enum DownloadKind
+{
+    Video,
+    Torrent,
+    DirectFile
+}
+
+public enum CatalogSourceFilter
+{
+    All,
+    YouTube,
+    VKontakte,
+    Rutube,
+    NnmClub
 }
 
 public enum SaveFolderMode
@@ -60,6 +80,12 @@ public enum BrowserCookieSource
     Firefox,
     Opera,
     Brave
+}
+
+public enum VetroffRouteMode
+{
+    SmartRfBypass,
+    AllTraffic
 }
 
 public sealed record NamedOption<T>(T Value, string Label)

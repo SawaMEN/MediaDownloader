@@ -19,6 +19,7 @@ public sealed class DownloadItem : ObservableObject
     public Guid Id { get; init; } = Guid.NewGuid();
     public string Url { get; init; } = string.Empty;
     public VideoPlatform Platform { get; init; }
+    public DownloadKind Kind { get; init; } = DownloadKind.Video;
     public VideoQuality Quality { get; init; }
     public OutputFormat Format { get; init; }
     public string DestinationFolder { get; init; } = string.Empty;
@@ -27,19 +28,29 @@ public sealed class DownloadItem : ObservableObject
 
     public CancellationTokenSource? CancellationTokenSource { get; set; }
 
-    public string QualityBadge => Quality switch
+    public string QualityBadge => Kind switch
     {
-        VideoQuality.Best => "Макс.",
-        VideoQuality.Uhd2160p => "4K",
-        VideoQuality.FullHd1080p => "1080p",
-        VideoQuality.Hd720p => "720p",
-        VideoQuality.Sd480p => "480p",
-        VideoQuality.Low360p => "360p",
-        VideoQuality.AudioOnly => "Аудио",
-        _ => "Авто"
+        DownloadKind.Torrent => "Торрент",
+        DownloadKind.DirectFile => "Файл",
+        _ => Quality switch
+        {
+            VideoQuality.Best => "Макс.",
+            VideoQuality.Uhd2160p => "4K",
+            VideoQuality.FullHd1080p => "1080p",
+            VideoQuality.Hd720p => "720p",
+            VideoQuality.Sd480p => "480p",
+            VideoQuality.Low360p => "360p",
+            VideoQuality.AudioOnly => "Аудио",
+            _ => "Авто"
+        }
     };
 
-    public string FormatBadge => Format.ToString().ToUpperInvariant();
+    public string FormatBadge => Kind switch
+    {
+        DownloadKind.Torrent => "P2P",
+        DownloadKind.DirectFile => "HTTP",
+        _ => Format.ToString().ToUpperInvariant()
+    };
 
     public string Title
     {

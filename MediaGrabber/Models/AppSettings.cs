@@ -29,4 +29,20 @@ public sealed class AppSettings
     public BrowserCookieSource CookieSource { get; set; } = BrowserCookieSource.None;
 
     public string ProxyUrl { get; set; } = string.Empty;
+
+    // ==================== VetrOFF Proxy (VPN) ====================
+    public bool VetroffEnabled { get; set; } = false;
+
+    public bool VetroffAutoConnect { get; set; } = true;
+
+    public string VetroffLink { get; set; } = string.Empty;
+
+    public int VetroffLocalPort { get; set; } = 10808;
+
+    public VetroffRouteMode VetroffRouteMode { get; set; } = VetroffRouteMode.SmartRfBypass;
+
+    public string CustomVetroffExePath { get; set; } = string.Empty;
+
+    // Optional NNM-Club session cookie (if guest tracker search requires login)
+    public string NnmClubCookie { get; set; } = string.Empty;
 }

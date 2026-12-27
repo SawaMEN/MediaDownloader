@@ -57,9 +57,20 @@ public partial class MainWindow : Window
         }
     }
 
+    private void CatalogSearchBox_KeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Enter && _viewModel.SearchCatalogCommand.CanExecute(null))
+        {
+            _viewModel.SearchCatalogCommand.Execute(null);
+            e.Handled = true;
+        }
+    }
+
     private void Window_DragOver(object sender, DragEventArgs e)
     {
-        if (e.Data.GetDataPresent(DataFormats.UnicodeText) || e.Data.GetDataPresent(DataFormats.Text))
+        if (e.Data.GetDataPresent(DataFormats.FileDrop) ||
+            e.Data.GetDataPresent(DataFormats.UnicodeText) ||
+            e.Data.GetDataPresent(DataFormats.Text))
         {
             e.Effects = DragDropEffects.Copy;
         }
@@ -72,6 +83,14 @@ public partial class MainWindow : Window
 
     private void Window_Drop(object sender, DragEventArgs e)
     {
+        if (e.Data.GetDataPresent(DataFormats.FileDrop) &&
+            e.Data.GetData(DataFormats.FileDrop) is string[] files &&
+            files.Length > 0)
+        {
+            _viewModel.HandleDroppedFiles(files);
+            return;
+        }
+
         string? dropped = null;
         if (e.Data.GetDataPresent(DataFormats.UnicodeText))
             dropped = e.Data.GetData(DataFormats.UnicodeText) as string;

@@ -1,3 +1,4 @@
+using System.IO;
 using System.Text.RegularExpressions;
 using System.Web;
 using MediaGrabber.Models;
@@ -8,18 +9,32 @@ public sealed record ParsedVideoUrl(
     bool IsValid,
     string NormalizedUrl,
     VideoPlatform Platform,
+    DownloadKind Kind,
     bool LooksLikePlaylist,
-    string HintText);
+    string HintText,
+    string SuggestedTitle = "");
 
 public static partial class UrlParserService
 {
+    private static readonly HashSet<string> DirectFileExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".mp4", ".mkv", ".avi", ".mov", ".webm", ".wmv", ".flv", ".m4v",
+        ".mp3", ".flac", ".wav", ".ogg", ".m4a", ".aac",
+        ".zip", ".rar", ".7z", ".tar", ".gz", ".xz",
+        ".iso", ".exe", ".msi", ".apk", ".pdf", ".epub", ".djvu",
+        ".png", ".jpg", ".jpeg", ".webp", ".gif"
+    };
+
     [GeneratedRegex(@"src\s*=\s*[""']([^""']+)[""']", RegexOptions.IgnoreCase)]
     private static partial Regex IframeSrcRegex();
+
+    [GeneratedRegex(@"magnet:\?[^\s<>""'\]]+", RegexOptions.IgnoreCase)]
+    private static partial Regex MagnetRegex();
 
     [GeneratedRegex(@"https?://[^\s<>""'\]\)]+", RegexOptions.IgnoreCase)]
     private static partial Regex HttpUrlRegex();
 
-    [GeneratedRegex(@"(?:(?:www\.|m\.|music\.)?(?:youtube\.com|youtu\.be|vk\.com|vkvideo\.ru|vk\.cc|rutube\.ru)/[^\s<>""'\]\)]+)", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"(?:(?:www\.|m\.|music\.)?(?:youtube\.com|youtu\.be|vk\.com|vkvideo\.ru|vk\.cc|rutube\.ru|nnmclub\.to|nnm-club\.me)/[^\s<>""'\]\)]+)", RegexOptions.IgnoreCase)]
     private static partial Regex BareKnownDomainRegex();
 
     [GeneratedRegex(@"video(-?\d+_\d+)", RegexOptions.IgnoreCase)]
@@ -34,11 +49,38 @@ public static partial class UrlParserService
     public static ParsedVideoUrl Parse(string? rawInput)
     {
         if (string.IsNullOrWhiteSpace(rawInput))
-            return new ParsedVideoUrl(false, string.Empty, VideoPlatform.Unknown, false, string.Empty);
+            return new ParsedVideoUrl(false, string.Empty, VideoPlatform.Unknown, DownloadKind.Video, false, string.Empty);
 
-        var candidate = ExtractUrl(rawInput.Trim());
+        var trimmed = rawInput.Trim().Trim('"');
+
+        // 1. Local .torrent file path
+        if (trimmed.EndsWith(".torrent", StringComparison.OrdinalIgnoreCase) &&
+            !trimmed.StartsWith("http://", StringComparison.OrdinalIgnoreCase) &&
+            !trimmed.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+        {
+            var fileName = Path.GetFileNameWithoutExtension(trimmed);
+            return new ParsedVideoUrl(true, trimmed, VideoPlatform.Torrent, DownloadKind.Torrent, false, "Локальный .torrent файл", fileName);
+        }
+
+        // 2. Magnet link
+        var magnetMatch = MagnetRegex().Match(trimmed);
+        if (magnetMatch.Success)
+        {
+            var magnet = magnetMatch.Value;
+            var suggestedTitle = ExtractMagnetDisplayName(magnet);
+            return new ParsedVideoUrl(
+                true,
+                magnet,
+                VideoPlatform.Torrent,
+                DownloadKind.Torrent,
+                false,
+                "Magnet-ссылка (торрент)",
+                suggestedTitle);
+        }
+
+        var candidate = ExtractUrl(trimmed);
         if (string.IsNullOrWhiteSpace(candidate))
-            return new ParsedVideoUrl(false, string.Empty, VideoPlatform.Unknown, false, "Вставьте корректную ссылку на видео");
+            return new ParsedVideoUrl(false, string.Empty, VideoPlatform.Unknown, DownloadKind.Video, false, "Вставьте ссылку на видео, magnet, .torrent или файл");
 
         if (!candidate.StartsWith("http://", StringComparison.OrdinalIgnoreCase) &&
             !candidate.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
@@ -49,7 +91,6 @@ public static partial class UrlParserService
                 candidate = "https://" + candidate;
         }
 
-        // Remove trailing punctuation often copied along with URLs in chats
         candidate = candidate.TrimEnd('.', ',', ';', '!', '?');
 
         if (!Uri.TryCreate(candidate, UriKind.Absolute, out var uri) ||
@@ -57,7 +98,7 @@ public static partial class UrlParserService
             string.IsNullOrWhiteSpace(uri.Host) ||
             !uri.Host.Contains('.'))
         {
-            return new ParsedVideoUrl(false, string.Empty, VideoPlatform.Unknown, false, "Некорректный формат URL");
+            return new ParsedVideoUrl(false, string.Empty, VideoPlatform.Unknown, DownloadKind.Video, false, "Некорректный формат URL");
         }
 
         var host = uri.Host.ToLowerInvariant();
@@ -73,18 +114,64 @@ public static partial class UrlParserService
         if (IsRutubeHost(host))
             return NormalizeRutube(uri);
 
-        return new ParsedVideoUrl(true, uri.AbsoluteUri, VideoPlatform.Other, false, "Другая поддерживаемая площадка");
+        if (IsNnmClubHost(host))
+        {
+            return new ParsedVideoUrl(
+                true,
+                uri.AbsoluteUri,
+                VideoPlatform.NnmClub,
+                DownloadKind.Torrent,
+                false,
+                "NNM-Club (торрент-раздача)");
+        }
+
+        // Remote .torrent link
+        if (uri.AbsolutePath.EndsWith(".torrent", StringComparison.OrdinalIgnoreCase))
+        {
+            var name = Path.GetFileNameWithoutExtension(Uri.UnescapeDataString(uri.AbsolutePath));
+            return new ParsedVideoUrl(true, uri.AbsoluteUri, VideoPlatform.Torrent, DownloadKind.Torrent, false, "Торрент-файл (.torrent)", name);
+        }
+
+        // Direct downloadable file by extension
+        var ext = Path.GetExtension(uri.AbsolutePath);
+        if (!string.IsNullOrWhiteSpace(ext) && DirectFileExtensions.Contains(ext))
+        {
+            var fileName = Path.GetFileName(Uri.UnescapeDataString(uri.AbsolutePath));
+            return new ParsedVideoUrl(true, uri.AbsoluteUri, VideoPlatform.DirectFile, DownloadKind.DirectFile, false, $"Прямая загрузка файла ({ext.ToUpperInvariant()})", fileName);
+        }
+
+        return new ParsedVideoUrl(true, uri.AbsoluteUri, VideoPlatform.Other, DownloadKind.Video, false, "Видео / медиа-ссылка");
     }
 
     public static bool ContainsSupportedUrl(string? text)
     {
         var parsed = Parse(text);
-        return parsed.IsValid && parsed.Platform is VideoPlatform.YouTube or VideoPlatform.VKontakte or VideoPlatform.Rutube;
+        return parsed.IsValid && parsed.Platform is
+            VideoPlatform.YouTube or
+            VideoPlatform.VKontakte or
+            VideoPlatform.Rutube or
+            VideoPlatform.NnmClub or
+            VideoPlatform.Torrent;
+    }
+
+    private static string ExtractMagnetDisplayName(string magnet)
+    {
+        try
+        {
+            var qIndex = magnet.IndexOf('?');
+            if (qIndex < 0)
+                return string.Empty;
+            var query = HttpUtility.ParseQueryString(magnet[(qIndex + 1)..]);
+            return query["dn"]?.Trim() ?? string.Empty;
+        }
+        catch
+        {
+            return string.Empty;
+        }
     }
 
     private static string ExtractUrl(string input)
     {
-        // Support pasting full <iframe src="..."> embed codes from VK/YouTube/Rutube
         if (input.Contains("<iframe", StringComparison.OrdinalIgnoreCase))
         {
             var iframeMatch = IframeSrcRegex().Match(input);
@@ -100,7 +187,6 @@ public static partial class UrlParserService
         if (bareMatch.Success)
             return bareMatch.Value;
 
-        // If the user typed a bare domain without spaces (e.g. site.com/video)
         if (!input.Contains(' ') && input.Contains('.'))
             return input;
 
@@ -119,6 +205,10 @@ public static partial class UrlParserService
     private static bool IsRutubeHost(string host) =>
         host is "rutube.ru" or "m.rutube.ru"
         || host.EndsWith(".rutube.ru", StringComparison.Ordinal);
+
+    private static bool IsNnmClubHost(string host) =>
+        host is "nnmclub.to" or "nnm-club.me" or "nnm-club.name" or "nnmclub.ch"
+        || host.EndsWith(".nnmclub.to", StringComparison.Ordinal);
 
     private static ParsedVideoUrl NormalizeYouTube(Uri uri)
     {
@@ -169,7 +259,7 @@ public static partial class UrlParserService
             normalized = uri.AbsoluteUri.Replace("://m.youtube.com/", "://www.youtube.com/", StringComparison.OrdinalIgnoreCase);
         }
 
-        return new ParsedVideoUrl(true, normalized, VideoPlatform.YouTube, isPlaylistPage || hasListParam, hint);
+        return new ParsedVideoUrl(true, normalized, VideoPlatform.YouTube, DownloadKind.Video, isPlaylistPage || hasListParam, hint);
     }
 
     private static ParsedVideoUrl NormalizeVk(Uri uri)
@@ -178,15 +268,12 @@ public static partial class UrlParserService
         var path = uri.AbsolutePath;
         var query = HttpUtility.ParseQueryString(uri.Query);
 
-        // Short redirect links like vk.cc/xxxxx
         if (host is "vk.cc" or "www.vk.cc")
-            return new ParsedVideoUrl(true, uri.AbsoluteUri, VideoPlatform.VKontakte, false, "ВКонтакте (короткая ссылка)");
+            return new ParsedVideoUrl(true, uri.AbsoluteUri, VideoPlatform.VKontakte, DownloadKind.Video, false, "ВКонтакте (короткая ссылка)");
 
-        // Embedded player URLs: vk.com/video_ext.php?oid=-123&id=456&hash=...
         if (path.Contains("video_ext.php", StringComparison.OrdinalIgnoreCase))
-            return new ParsedVideoUrl(true, uri.AbsoluteUri, VideoPlatform.VKontakte, false, "ВКонтакте (embed-ссылка)");
+            return new ParsedVideoUrl(true, uri.AbsoluteUri, VideoPlatform.VKontakte, DownloadKind.Video, false, "ВКонтакте (embed-ссылка)");
 
-        // Links copied from feed/wall/messages: vk.com/feed?z=video-123_456%2F...
         var zParam = query["z"];
         if (!string.IsNullOrWhiteSpace(zParam))
         {
@@ -198,6 +285,7 @@ public static partial class UrlParserService
                     true,
                     $"https://vk.com/video{vidMatch.Groups[1].Value}",
                     VideoPlatform.VKontakte,
+                    DownloadKind.Video,
                     false,
                     "ВКонтакте (из ленты/поста)");
             }
@@ -209,12 +297,12 @@ public static partial class UrlParserService
                     true,
                     $"https://vk.com/clip{clipMatch.Groups[1].Value}",
                     VideoPlatform.VKontakte,
+                    DownloadKind.Video,
                     false,
                     "VK Клип");
             }
         }
 
-        // Normalize mobile subdomains
         var normalized = uri.AbsoluteUri
             .Replace("://m.vk.com/", "://vk.com/", StringComparison.OrdinalIgnoreCase)
             .Replace("://m.vkvideo.ru/", "://vkvideo.ru/", StringComparison.OrdinalIgnoreCase);
@@ -228,7 +316,7 @@ public static partial class UrlParserService
                     ? "VK Видео"
                     : "ВКонтакте видео";
 
-        return new ParsedVideoUrl(true, normalized, VideoPlatform.VKontakte, looksLikePlaylist, hint);
+        return new ParsedVideoUrl(true, normalized, VideoPlatform.VKontakte, DownloadKind.Video, looksLikePlaylist, hint);
     }
 
     private static ParsedVideoUrl NormalizeRutube(Uri uri)
@@ -239,7 +327,6 @@ public static partial class UrlParserService
         var normalized = uri.AbsoluteUri
             .Replace("://m.rutube.ru/", "://rutube.ru/", StringComparison.OrdinalIgnoreCase);
 
-        // Convert embed links /play/embed/<id>/ to /video/<id>/ while preserving private token ?p=...
         var embedMatch = RutubeEmbedRegex().Match(path);
         if (embedMatch.Success)
         {
@@ -248,7 +335,7 @@ public static partial class UrlParserService
             normalized = string.IsNullOrWhiteSpace(pToken)
                 ? $"https://rutube.ru/video/{id}/"
                 : $"https://rutube.ru/video/private/{id}/?p={Uri.EscapeDataString(pToken)}";
-            return new ParsedVideoUrl(true, normalized, VideoPlatform.Rutube, false, "Rutube (embed-ссылка)");
+            return new ParsedVideoUrl(true, normalized, VideoPlatform.Rutube, DownloadKind.Video, false, "Rutube (embed-ссылка)");
         }
 
         bool looksLikePlaylist = path.StartsWith("/plst/", StringComparison.OrdinalIgnoreCase);
@@ -262,6 +349,6 @@ public static partial class UrlParserService
                         ? "Rutube плейлист"
                         : "Rutube видео";
 
-        return new ParsedVideoUrl(true, normalized, VideoPlatform.Rutube, looksLikePlaylist, hint);
+        return new ParsedVideoUrl(true, normalized, VideoPlatform.Rutube, DownloadKind.Video, looksLikePlaylist, hint);
     }
 }
