@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
 using System.Net.Http;
+using MediaGrabber.Models;
 
 namespace MediaGrabber.Services;
 
@@ -10,16 +11,6 @@ public sealed class ToolManagerService
     private const string YtDlpDownloadUrl = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe";
     private const string FfmpegZipUrl = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip";
     private const string Aria2ZipUrl = "https://github.com/aria2/aria2/releases/download/release-1.37.0/aria2-1.37.0-win-64bit-build1.zip";
-
-    private static readonly HttpClient Http = new()
-    {
-        Timeout = TimeSpan.FromMinutes(15)
-    };
-
-    static ToolManagerService()
-    {
-        Http.DefaultRequestHeaders.UserAgent.ParseAdd("MediaGrabber/1.2 (+https://github.com/SawaMEN/MediaDownloader)");
-    }
 
     public string ToolsDirectory { get; }
 
@@ -74,6 +65,8 @@ public sealed class ToolManagerService
 
     public async Task InstallOrUpdateToolsAsync(
         bool forceUpdateYtDlp,
+        VetroffProxyService? vetroffProxy = null,
+        AppSettings? settings = null,
         IProgress<(double Percent, string Message)>? progress = null,
         CancellationToken ct = default)
     {
@@ -89,6 +82,11 @@ public sealed class ToolManagerService
             return;
         }
 
+        // Use VetrOFF Proxy if connected (useful when GitHub/gyan.dev is throttled), otherwise direct
+        using var http = vetroffProxy is not null && settings is not null && vetroffProxy.IsConnected
+            ? vetroffProxy.CreateHttpClient(VideoPlatform.YouTube, settings, TimeSpan.FromMinutes(15))
+            : CreateDirectHttpClient();
+
         var steps = new List<Func<double, double, Task>>();
 
         if (needYtDlp)
@@ -98,7 +96,7 @@ public sealed class ToolManagerService
                 progress?.Report((startPct, "Скачивание yt-dlp.exe..."));
                 var target = Path.Combine(ToolsDirectory, "yt-dlp.exe");
                 var temp = target + ".tmp";
-                await DownloadFileWithProgressAsync(YtDlpDownloadUrl, temp,
+                await DownloadFileWithProgressAsync(http, YtDlpDownloadUrl, temp,
                     p => progress?.Report((startPct + p / 100.0 * share, $"Скачивание yt-dlp.exe... {p:0}%")), ct);
                 File.Move(temp, target, overwrite: true);
             });
@@ -112,7 +110,7 @@ public sealed class ToolManagerService
                 var zipPath = Path.Combine(ToolsDirectory, "aria2_download.zip");
                 try
                 {
-                    await DownloadFileWithProgressAsync(Aria2ZipUrl, zipPath,
+                    await DownloadFileWithProgressAsync(http, Aria2ZipUrl, zipPath,
                         p => progress?.Report((startPct + p / 100.0 * share * 0.85, $"Скачивание aria2c... {p:0}%")), ct);
                     progress?.Report((startPct + share * 0.9, "Распаковка aria2c.exe..."));
                     await Task.Run(() => ExtractMatchingBinaries(zipPath, ToolsDirectory, "aria2c.exe"), ct);
@@ -132,7 +130,7 @@ public sealed class ToolManagerService
                 var zipPath = Path.Combine(ToolsDirectory, "ffmpeg_download.zip");
                 try
                 {
-                    await DownloadFileWithProgressAsync(FfmpegZipUrl, zipPath,
+                    await DownloadFileWithProgressAsync(http, FfmpegZipUrl, zipPath,
                         p => progress?.Report((startPct + p / 100.0 * share * 0.85, $"Скачивание FFmpeg... {p:0}%")), ct);
                     progress?.Report((startPct + share * 0.9, "Распаковка ffmpeg.exe и ffprobe.exe..."));
                     await Task.Run(() => ExtractMatchingBinaries(zipPath, ToolsDirectory, "ffmpeg.exe", "ffprobe.exe"), ct);
@@ -153,6 +151,13 @@ public sealed class ToolManagerService
         progress?.Report((100, "Все компоненты готовы к работе!"));
     }
 
+    private static HttpClient CreateDirectHttpClient()
+    {
+        var client = new HttpClient { Timeout = TimeSpan.FromMinutes(15) };
+        client.DefaultRequestHeaders.UserAgent.ParseAdd("MediaGrabber/1.2 (+https://github.com/SawaMEN/MediaDownloader)");
+        return client;
+    }
+
     private static void ExtractMatchingBinaries(string zipPath, string destinationDir, params string[] names)
     {
         var set = new HashSet<string>(names, StringComparer.OrdinalIgnoreCase);
@@ -171,12 +176,13 @@ public sealed class ToolManagerService
     }
 
     private static async Task DownloadFileWithProgressAsync(
+        HttpClient http,
         string url,
         string destinationPath,
         Action<double> onPercent,
         CancellationToken ct)
     {
-        using var response = await Http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct);
+        using var response = await http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct);
         response.EnsureSuccessStatusCode();
 
         var totalBytes = response.Content.Headers.ContentLength;

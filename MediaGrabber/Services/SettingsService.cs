@@ -15,6 +15,7 @@ public sealed class SettingsService
     private readonly string _appDataDir;
     private readonly string _settingsPath;
     private readonly string _historyPath;
+    private readonly string _queuePath;
 
     public SettingsService()
     {
@@ -25,6 +26,7 @@ public sealed class SettingsService
 
         _settingsPath = Path.Combine(_appDataDir, "settings.json");
         _historyPath = Path.Combine(_appDataDir, "history.json");
+        _queuePath = Path.Combine(_appDataDir, "queue.json");
     }
 
     public AppSettings LoadSettings()
@@ -44,13 +46,34 @@ public sealed class SettingsService
                     if (string.IsNullOrWhiteSpace(settings.FilenameTemplate))
                         settings.FilenameTemplate = "%(title)s.%(ext)s";
                     settings.MaxConcurrentDownloads = Math.Clamp(settings.MaxConcurrentDownloads, 1, 4);
+                    settings.SpeedLimitMBps = Math.Clamp(settings.SpeedLimitMBps, 0, 500);
+                    settings.VetroffProfiles ??= new List<VetroffServerProfile>();
+
+                    // Migrate legacy single VetroffLink into VetroffProfiles list automatically
+                    if (!string.IsNullOrWhiteSpace(settings.VetroffLink) && settings.VetroffProfiles.Count == 0)
+                    {
+                        var info = VetroffLinkParser.Parse(settings.VetroffLink);
+                        if (info.IsValid)
+                        {
+                            var migrated = new VetroffServerProfile
+                            {
+                                Name = info.PrimaryServer,
+                                Link = VetroffLinkParser.ExtractLink(settings.VetroffLink),
+                                ServerHost = info.PrimaryServer,
+                                Transport = info.Transport
+                            };
+                            settings.VetroffProfiles.Add(migrated);
+                            settings.SelectedVetroffProfileId = migrated.Id;
+                        }
+                    }
+
                     return settings;
                 }
             }
         }
         catch
         {
-            // Fall back to defaults if settings file is corrupted
+            // Fall back to defaults
         }
 
         return new AppSettings();
@@ -82,7 +105,7 @@ public sealed class SettingsService
         }
         catch
         {
-            // Ignore corrupted history
+            // Ignore
         }
 
         return new List<HistoryEntry>();
@@ -99,7 +122,62 @@ public sealed class SettingsService
         }
         catch
         {
-            // Ignore write errors
+            // Ignore
+        }
+    }
+
+    public List<SavedQueueEntry> LoadQueue()
+    {
+        try
+        {
+            if (File.Exists(_queuePath))
+            {
+                var json = File.ReadAllText(_queuePath);
+                return JsonSerializer.Deserialize<List<SavedQueueEntry>>(json, JsonOptions) ?? new List<SavedQueueEntry>();
+            }
+        }
+        catch
+        {
+            // Ignore
+        }
+
+        return new List<SavedQueueEntry>();
+    }
+
+    public void SaveQueue(IEnumerable<DownloadItem> items)
+    {
+        try
+        {
+            Directory.CreateDirectory(_appDataDir);
+            var pending = items
+                .Where(d => d.IsActive || d.IsPaused)
+                .Select(d => new SavedQueueEntry
+                {
+                    Url = d.Url,
+                    Platform = d.Platform,
+                    Kind = d.Kind,
+                    Quality = d.Quality,
+                    Format = d.Format,
+                    DestinationFolder = d.DestinationFolder,
+                    DownloadPlaylist = d.DownloadPlaylist,
+                    SelectedTorrentFiles = d.SelectedTorrentFiles,
+                    ClipStart = d.ClipStart,
+                    ClipEnd = d.ClipEnd,
+                    DownloadSubtitles = d.DownloadSubtitles,
+                    EmbedThumbnail = d.EmbedThumbnail,
+                    Title = d.Title,
+                    Uploader = d.Uploader,
+                    ThumbnailUrl = d.ThumbnailUrl,
+                    WasPaused = d.IsPaused
+                })
+                .ToList();
+
+            var json = JsonSerializer.Serialize(pending, JsonOptions);
+            File.WriteAllText(_queuePath, json);
+        }
+        catch
+        {
+            // Ignore
         }
     }
 }

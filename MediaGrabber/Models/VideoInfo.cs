@@ -1,5 +1,14 @@
 namespace MediaGrabber.Models;
 
+public sealed record VideoFormatOption(
+    VideoQuality Quality,
+    int Height,
+    long EstimatedBytes,
+    string Label)
+{
+    public override string ToString() => Label;
+}
+
 public sealed class VideoInfo
 {
     public string OriginalUrl { get; init; } = string.Empty;
@@ -13,6 +22,7 @@ public sealed class VideoInfo
     public int? MaxHeight { get; init; }
     public bool IsPlaylist { get; init; }
     public int PlaylistCount { get; init; }
+    public List<VideoFormatOption> AvailableFormats { get; init; } = new();
 
     public string DurationDisplay => Duration.HasValue
         ? Duration.Value.TotalHours >= 1

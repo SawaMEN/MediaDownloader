@@ -12,14 +12,17 @@
     <Version>1.0.0</Version>
     <Authors>MediaGrabber</Authors>
     <Description>Общий загрузчик видео и торрентов с каталогом и встроенным VetrOFF Proxy</Description>
+    <ApplicationIcon>Assets\app.ico</ApplicationIcon>
   </PropertyGroup>
 
   <ItemGroup>
-    <Content Include="Native\vetroff_bridge.dll"
-             Link="vetroff_bridge.dll"
-             CopyToOutputDirectory="PreserveNewest"
-             ExcludeFromSingleFile="false"
-             Condition="Exists('Native\vetroff_bridge.dll')" />
+    <Resource Include="Assets\app.ico" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="Native\vetroff_bridge.dll"
+                      LogicalName="MediaGrabber.Native.vetroff_bridge.dll"
+                      Condition="Exists('Native\vetroff_bridge.dll')" />
   </ItemGroup>
 
 </Project>

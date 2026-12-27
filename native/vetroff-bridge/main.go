@@ -7,6 +7,7 @@ import "C"
 
 import (
 	"context"
+	"encoding/json"
 	"net"
 	"strings"
 	"sync"
@@ -122,6 +123,27 @@ func VetroffValidateLink(linkC *C.char, errBuf *C.char, errBufLen C.int) C.int {
 		writeCString(errBuf, errBufLen, err.Error())
 		return 1
 	}
+	return 0
+}
+
+//export VetroffGetSnapshot
+func VetroffGetSnapshot(outBuf *C.char, outBufLen C.int) C.int {
+	mu.Lock()
+	c := activeClient
+	isRun := running
+	mu.Unlock()
+
+	if !isRun || c == nil {
+		return 1
+	}
+
+	snap := c.Snapshot()
+	raw, err := json.Marshal(snap)
+	if err != nil {
+		return 2
+	}
+
+	writeCString(outBuf, outBufLen, string(raw))
 	return 0
 }
 

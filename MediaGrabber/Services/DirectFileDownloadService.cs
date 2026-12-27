@@ -54,11 +54,29 @@ public sealed class DirectFileDownloadService
                 var sw = Stopwatch.StartNew();
                 var lastReport = TimeSpan.Zero;
                 long lastBytes = 0;
+                long windowBytes = 0;
+                var windowStart = Stopwatch.StartNew();
 
                 while ((read = await source.ReadAsync(buffer, ct)) > 0)
                 {
                     await destination.WriteAsync(buffer.AsMemory(0, read), ct);
                     downloaded += read;
+                    windowBytes += read;
+
+                    // Optional global speed limit throttling
+                    if (settings.SpeedLimitMBps > 0)
+                    {
+                        long limitBytesPerSec = settings.SpeedLimitMBps * 1024L * 1024L;
+                        var expectedMs = windowBytes * 1000.0 / limitBytesPerSec;
+                        var actualMs = windowStart.Elapsed.TotalMilliseconds;
+                        if (expectedMs > actualMs + 10)
+                            await Task.Delay((int)Math.Min(expectedMs - actualMs, 500), ct);
+                        if (windowStart.Elapsed.TotalSeconds >= 1)
+                        {
+                            windowBytes = 0;
+                            windowStart.Restart();
+                        }
+                    }
 
                     var now = sw.Elapsed;
                     if ((now - lastReport).TotalMilliseconds >= 250)
@@ -73,10 +91,10 @@ public sealed class DirectFileDownloadService
                             : 0;
 
                         var sizeText = totalBytes.HasValue
-                            ? $"{FormatBytes(downloaded)} / {FormatBytes(totalBytes.Value)}"
-                            : FormatBytes(downloaded);
+                            ? $"{TorrentFileEntry.FormatBytes(downloaded)} / {TorrentFileEntry.FormatBytes(totalBytes.Value)}"
+                            : TorrentFileEntry.FormatBytes(downloaded);
 
-                        var speedText = $"{FormatBytes((long)bytesPerSec)}/с";
+                        var speedText = $"{TorrentFileEntry.FormatBytes((long)bytesPerSec)}/с";
                         var etaText = totalBytes.HasValue && bytesPerSec > 0
                             ? $"Осталось {FormatEta((totalBytes.Value - downloaded) / bytesPerSec)}"
                             : string.Empty;
@@ -109,8 +127,11 @@ public sealed class DirectFileDownloadService
             TryDelete(tempPath);
             RunOnUi(() =>
             {
-                item.Status = DownloadStatus.Cancelled;
-                item.StatusDetail = "Загрузка отменена";
+                if (item.Status != DownloadStatus.Paused)
+                {
+                    item.Status = DownloadStatus.Cancelled;
+                    item.StatusDetail = "Загрузка отменена";
+                }
                 item.Speed = string.Empty;
                 item.Eta = string.Empty;
             });
@@ -171,14 +192,6 @@ public sealed class DirectFileDownloadService
         }
         return path;
     }
-
-    private static string FormatBytes(long bytes) => bytes switch
-    {
-        >= 1L << 30 => $"{bytes / (double)(1L << 30):0.##} ГБ",
-        >= 1L << 20 => $"{bytes / (double)(1L << 20):0.#} МБ",
-        >= 1L << 10 => $"{bytes / (double)(1L << 10):0.#} КБ",
-        _ => $"{bytes} Б"
-    };
 
     private static string FormatEta(double seconds)
     {

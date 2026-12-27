@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Http;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -8,7 +9,8 @@ namespace MediaGrabber.Services;
 
 public sealed record CatalogSearchResult(
     List<CatalogItem> Items,
-    List<string> Warnings);
+    List<string> Warnings,
+    bool HasMore);
 
 public sealed partial class CatalogSearchService
 {
@@ -54,31 +56,90 @@ public sealed partial class CatalogSearchService
         _vetroffProxy = vetroffProxy;
     }
 
+    public async Task<(bool Ok, string CookieHeader, string Message)> LoginNnmClubAsync(
+        string username,
+        string password,
+        AppSettings settings,
+        CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(username) || string.IsNullOrWhiteSpace(password))
+            return (false, string.Empty, "Укажите логин и пароль NNM-Club.");
+
+        var cookies = new CookieContainer();
+        using var http = _vetroffProxy.CreateHttpClient(VideoPlatform.NnmClub, settings, TimeSpan.FromSeconds(20), cookies);
+
+        var cp1251 = Encoding.GetEncoding(1251);
+        var loginUrl = new Uri("https://nnmclub.to/forum/login.php");
+
+        // Warm up session cookie first
+        try
+        {
+            using var _ = await http.GetAsync(loginUrl, ct);
+        }
+        catch (Exception ex)
+        {
+            return (false, string.Empty, $"Не удалось открыть nnmclub.to (включите VetrOFF Proxy): {ex.Message}");
+        }
+
+        var body = $"username={UrlEncodeWindows1251(username.Trim(), cp1251)}" +
+                   $"&password={UrlEncodeWindows1251(password, cp1251)}" +
+                   "&autologin=on&redirect=&login=%C2%F5%EE%E4";
+
+        using var content = new ByteArrayContent(cp1251.GetBytes(body));
+        content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/x-www-form-urlencoded")
+        {
+            CharSet = "windows-1251"
+        };
+
+        using var response = await http.PostAsync(loginUrl, content, ct);
+        var respBytes = await response.Content.ReadAsByteArrayAsync(ct);
+        var respHtml = cp1251.GetString(respBytes);
+
+        var uriCookies = cookies.GetCookies(new Uri("https://nnmclub.to/"));
+        var pairs = new List<string>();
+        bool hasAuthData = false;
+        foreach (Cookie c in uriCookies)
+        {
+            pairs.Add($"{c.Name}={c.Value}");
+            if (c.Name.Contains("_data", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(c.Value))
+                hasAuthData = true;
+        }
+
+        if (!hasAuthData || respHtml.Contains("неверное или неактивное имя", StringComparison.OrdinalIgnoreCase))
+            return (false, string.Empty, "Неверный логин/пароль или требуется капча на сайте nnmclub.to.");
+
+        return (true, string.Join("; ", pairs), $"Вход в NNM-Club выполнен ({username.Trim()})");
+    }
+
     public async Task<CatalogSearchResult> SearchAsync(
         string query,
         CatalogSourceFilter source,
+        CatalogSortOrder sortOrder,
+        NnmCategoryFilter nnmCategory,
+        int page,
         AppSettings settings,
         CancellationToken ct = default)
     {
         if (string.IsNullOrWhiteSpace(query))
-            return new CatalogSearchResult([], []);
+            return new CatalogSearchResult([], [], false);
 
+        page = Math.Max(1, page);
         var trimmed = query.Trim();
         var tasks = new List<(string Label, Task<List<CatalogItem>> Task)>();
 
         int perSourceLimit = source == CatalogSourceFilter.All ? 8 : 20;
 
         if (source is CatalogSourceFilter.All or CatalogSourceFilter.YouTube)
-            tasks.Add(("YouTube", _ytDlpService.SearchYouTubeAsync(trimmed, perSourceLimit, settings, ct)));
+            tasks.Add(("YouTube", _ytDlpService.SearchYouTubeAsync(trimmed, page, perSourceLimit, settings, ct)));
 
         if (source is CatalogSourceFilter.All or CatalogSourceFilter.Rutube)
-            tasks.Add(("Rutube", SearchRutubeAsync(trimmed, perSourceLimit, settings, ct)));
+            tasks.Add(("Rutube", SearchRutubeAsync(trimmed, page, perSourceLimit, settings, ct)));
 
-        if (source is CatalogSourceFilter.All or CatalogSourceFilter.VKontakte)
+        if (source is CatalogSourceFilter.All or CatalogSourceFilter.VKontakte && page == 1)
             tasks.Add(("ВКонтакте", SearchVkAsync(trimmed, perSourceLimit, settings, ct)));
 
         if (source is CatalogSourceFilter.All or CatalogSourceFilter.NnmClub)
-            tasks.Add(("NNM-Club", SearchNnmClubAsync(trimmed, perSourceLimit, settings, ct)));
+            tasks.Add(("NNM-Club", SearchNnmClubAsync(trimmed, sortOrder, nnmCategory, page, perSourceLimit, settings, ct)));
 
         var allBuckets = new List<List<CatalogItem>>();
         var warnings = new List<string>();
@@ -103,14 +164,13 @@ public sealed partial class CatalogSearchService
                 lock (warnings)
                 {
                     var needsVpnHint = entry.Label is "YouTube" or "NNM-Club" && !_vetroffProxy.IsConnected
-                        ? " (подключите VetrOFF Proxy в Настройках)"
+                        ? " (подключите VetrOFF Proxy)"
                         : string.Empty;
                     warnings.Add($"{entry.Label}: {ex.Message}{needsVpnHint}");
                 }
             }
         }));
 
-        // Interleave results nicely when searching "All" so every platform appears near the top
         var merged = new List<CatalogItem>();
         if (source == CatalogSourceFilter.All && allBuckets.Count > 1)
         {
@@ -130,17 +190,22 @@ public sealed partial class CatalogSearchService
                 merged.AddRange(bucket);
         }
 
-        return new CatalogSearchResult(merged, warnings);
+        if (source == CatalogSourceFilter.NnmClub && sortOrder == CatalogSortOrder.Seeders)
+            merged = merged.OrderByDescending(i => i.Seeders).ToList();
+
+        bool hasMore = merged.Count >= Math.Min(6, perSourceLimit) && page < 5;
+        return new CatalogSearchResult(merged, warnings, hasMore);
     }
 
     private async Task<List<CatalogItem>> SearchRutubeAsync(
         string query,
+        int page,
         int limit,
         AppSettings settings,
         CancellationToken ct)
     {
         using var http = _vetroffProxy.CreateHttpClient(VideoPlatform.Rutube, settings, TimeSpan.FromSeconds(15));
-        var url = $"https://rutube.ru/api/search/video/?query={Uri.EscapeDataString(query)}&page=1&page_size={limit}&format=json";
+        var url = $"https://rutube.ru/api/search/video/?query={Uri.EscapeDataString(query)}&page={page}&page_size={limit}&format=json";
 
         using var response = await http.GetAsync(url, ct);
         response.EnsureSuccessStatusCode();
@@ -209,7 +274,6 @@ public sealed partial class CatalogSearchService
         var results = new List<CatalogItem>();
         var seenUrls = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        // Strategy 1: Direct scrape of VK Video public search page
         try
         {
             using var http = _vetroffProxy.CreateHttpClient(VideoPlatform.VKontakte, settings, TimeSpan.FromSeconds(15));
@@ -273,10 +337,9 @@ public sealed partial class CatalogSearchService
         }
         catch
         {
-            // Fall through to web search fallback
+            // Fall through to web fallback
         }
 
-        // Strategy 2: Web index fallback when VK search requires browser login/JS
         if (results.Count == 0)
         {
             var ddgItems = await SearchDuckDuckGoSiteAsync(
@@ -300,6 +363,9 @@ public sealed partial class CatalogSearchService
 
     private async Task<List<CatalogItem>> SearchNnmClubAsync(
         string query,
+        CatalogSortOrder sortOrder,
+        NnmCategoryFilter category,
+        int page,
         int limit,
         AppSettings settings,
         CancellationToken ct)
@@ -312,7 +378,27 @@ public sealed partial class CatalogSearchService
 
         var cp1251 = Encoding.GetEncoding(1251);
         var encodedQuery = UrlEncodeWindows1251(query, cp1251);
-        var trackerUrl = $"https://nnmclub.to/forum/tracker.php?nm={encodedQuery}&f=-1&o=10&s=2";
+
+        int sortCode = sortOrder switch
+        {
+            CatalogSortOrder.Size => 7,
+            CatalogSortOrder.Date => 1,
+            _ => 10 // Seeders
+        };
+
+        string categoryParam = category switch
+        {
+            NnmCategoryFilter.Movies => "&c=2",
+            NnmCategoryFilter.Series => "&c=16",
+            NnmCategoryFilter.Games => "&c=17",
+            NnmCategoryFilter.Software => "&c=15",
+            NnmCategoryFilter.Music => "&c=26",
+            NnmCategoryFilter.Books => "&c=25",
+            _ => "&f=-1"
+        };
+
+        int startOffset = (page - 1) * 50;
+        var trackerUrl = $"https://nnmclub.to/forum/tracker.php?nm={encodedQuery}{categoryParam}&o={sortCode}&s=2&start={startOffset}";
 
         using var response = await http.GetAsync(trackerUrl, ct);
         if (response.IsSuccessStatusCode)
@@ -340,7 +426,7 @@ public sealed partial class CatalogSearchService
                     continue;
 
                 var categoryMatch = NnmCategoryRegex().Match(rowHtml);
-                var category = categoryMatch.Success ? CleanHtml(categoryMatch.Groups[1].Value) : "NNM-Club";
+                var catName = categoryMatch.Success ? CleanHtml(categoryMatch.Groups[1].Value) : "NNM-Club";
 
                 var dlMatch = NnmDownloadLinkRegex().Match(rowHtml);
                 var dlUrl = dlMatch.Success
@@ -367,7 +453,7 @@ public sealed partial class CatalogSearchService
                     SecondaryUrl = dlUrl,
                     Platform = VideoPlatform.NnmClub,
                     Kind = DownloadKind.Torrent,
-                    AuthorOrCategory = category,
+                    AuthorOrCategory = catName,
                     SizeText = sizeText,
                     Seeders = seeders,
                     Leechers = leechers
@@ -375,11 +461,21 @@ public sealed partial class CatalogSearchService
             }
         }
 
-        // Fallback if tracker.php requires guest login or returned empty rows
-        if (results.Count == 0)
+        if (results.Count == 0 && page == 1)
         {
+            var catKeyword = category switch
+            {
+                NnmCategoryFilter.Movies => " фильм",
+                NnmCategoryFilter.Series => " сериал",
+                NnmCategoryFilter.Games => " игра",
+                NnmCategoryFilter.Software => " программа",
+                NnmCategoryFilter.Music => " музыка",
+                NnmCategoryFilter.Books => " книга",
+                _ => string.Empty
+            };
+
             var ddgItems = await SearchDuckDuckGoSiteAsync(
-                $"site:nnmclub.to/forum/viewtopic.php {query}",
+                $"site:nnmclub.to/forum/viewtopic.php {query}{catKeyword}",
                 VideoPlatform.NnmClub,
                 DownloadKind.Torrent,
                 "NNM-Club (индекс)",
@@ -403,7 +499,7 @@ public sealed partial class CatalogSearchService
         CancellationToken ct)
     {
         var results = new List<CatalogItem>();
-        using var http = _vetroffProxy.CreateHttpClient(VideoPlatform.Other, settings, TimeSpan.FromSeconds(15));
+        using var http = _vetroffProxy.CreateHttpClient(VideoPlatform.YouTube, settings, TimeSpan.FromSeconds(15));
         var url = $"https://html.duckduckgo.com/html/?q={Uri.EscapeDataString(searchQuery)}";
 
         using var response = await http.GetAsync(url, ct);

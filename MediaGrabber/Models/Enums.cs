@@ -36,6 +36,25 @@ public enum CatalogSourceFilter
     NnmClub
 }
 
+public enum CatalogSortOrder
+{
+    Relevance,
+    Seeders,
+    Size,
+    Date
+}
+
+public enum NnmCategoryFilter
+{
+    All,
+    Movies,
+    Series,
+    Games,
+    Software,
+    Music,
+    Books
+}
+
 public enum SaveFolderMode
 {
     AlwaysUseDefaultFolder,
@@ -66,6 +85,7 @@ public enum DownloadStatus
     Queued,
     FetchingInfo,
     Downloading,
+    Paused,
     Merging,
     Completed,
     Failed,
@@ -84,6 +104,7 @@ public enum BrowserCookieSource
 
 public enum VetroffRouteMode
 {
+    OnlyYouTubeAndNnm,
     SmartRfBypass,
     AllTraffic
 }

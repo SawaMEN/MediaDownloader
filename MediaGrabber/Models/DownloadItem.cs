@@ -24,13 +24,19 @@ public sealed class DownloadItem : ObservableObject
     public OutputFormat Format { get; init; }
     public string DestinationFolder { get; init; } = string.Empty;
     public bool DownloadPlaylist { get; init; }
+    public string SelectedTorrentFiles { get; set; } = string.Empty; // comma-separated 1-based aria2 indices
+    public string ClipStart { get; init; } = string.Empty;
+    public string ClipEnd { get; init; } = string.Empty;
+    public bool DownloadSubtitles { get; init; }
+    public bool EmbedThumbnail { get; init; }
+    public string Aria2Gid { get; set; } = string.Empty;
     public DateTime CreatedAt { get; init; } = DateTime.Now;
 
     public CancellationTokenSource? CancellationTokenSource { get; set; }
 
     public string QualityBadge => Kind switch
     {
-        DownloadKind.Torrent => "Торрент",
+        DownloadKind.Torrent => string.IsNullOrWhiteSpace(SelectedTorrentFiles) ? "Торрент" : "Торрент (выбор)",
         DownloadKind.DirectFile => "Файл",
         _ => Quality switch
         {
@@ -49,7 +55,9 @@ public sealed class DownloadItem : ObservableObject
     {
         DownloadKind.Torrent => "P2P",
         DownloadKind.DirectFile => "HTTP",
-        _ => Format.ToString().ToUpperInvariant()
+        _ => !string.IsNullOrWhiteSpace(ClipStart) || !string.IsNullOrWhiteSpace(ClipEnd)
+            ? $"{Format.ToString().ToUpperInvariant()} ✂"
+            : Format.ToString().ToUpperInvariant()
     };
 
     public string Title
@@ -78,6 +86,9 @@ public sealed class DownloadItem : ObservableObject
             if (SetProperty(ref _status, value))
             {
                 OnPropertyChanged(nameof(IsActive));
+                OnPropertyChanged(nameof(IsPaused));
+                OnPropertyChanged(nameof(CanPause));
+                OnPropertyChanged(nameof(CanResume));
                 OnPropertyChanged(nameof(IsCompleted));
                 OnPropertyChanged(nameof(CanRetry));
                 OnPropertyChanged(nameof(IsIndeterminate));
@@ -138,9 +149,35 @@ public sealed class DownloadItem : ObservableObject
         or DownloadStatus.Downloading
         or DownloadStatus.Merging;
 
+    public bool IsPaused => Status == DownloadStatus.Paused;
+
+    public bool CanPause => Status is DownloadStatus.Downloading or DownloadStatus.FetchingInfo or DownloadStatus.Queued;
+
+    public bool CanResume => Status == DownloadStatus.Paused;
+
     public bool IsCompleted => Status == DownloadStatus.Completed;
 
     public bool CanRetry => Status is DownloadStatus.Failed or DownloadStatus.Cancelled;
 
     public bool IsIndeterminate => Status is DownloadStatus.FetchingInfo or DownloadStatus.Merging;
+}
+
+public sealed class SavedQueueEntry
+{
+    public string Url { get; set; } = string.Empty;
+    public VideoPlatform Platform { get; set; }
+    public DownloadKind Kind { get; set; }
+    public VideoQuality Quality { get; set; }
+    public OutputFormat Format { get; set; }
+    public string DestinationFolder { get; set; } = string.Empty;
+    public bool DownloadPlaylist { get; set; }
+    public string SelectedTorrentFiles { get; set; } = string.Empty;
+    public string ClipStart { get; set; } = string.Empty;
+    public string ClipEnd { get; set; } = string.Empty;
+    public bool DownloadSubtitles { get; set; }
+    public bool EmbedThumbnail { get; set; }
+    public string Title { get; set; } = string.Empty;
+    public string Uploader { get; set; } = string.Empty;
+    public string ThumbnailUrl { get; set; } = string.Empty;
+    public bool WasPaused { get; set; }
 }

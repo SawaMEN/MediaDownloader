@@ -2,8 +2,11 @@ using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Net.Http;
+using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using MediaGrabber.Models;
 
 namespace MediaGrabber.Services;
@@ -11,6 +14,90 @@ namespace MediaGrabber.Services;
 internal static class VetroffNativeBridge
 {
     public const string DllName = "vetroff_bridge.dll";
+    public const string EmbeddedResourceName = "MediaGrabber.Native.vetroff_bridge.dll";
+
+    private static string? _resolvedDllPath;
+    private static bool _resolverRegistered;
+
+    public static bool EnsureNativeLoaded()
+    {
+        if (!_resolverRegistered)
+        {
+            _resolverRegistered = true;
+            NativeLibrary.SetDllImportResolver(typeof(VetroffNativeBridge).Assembly, ResolveNativeLibrary);
+        }
+
+        var path = EnsureExtractedBridgePath();
+        if (!string.IsNullOrWhiteSpace(path) && NativeLibrary.TryLoad(path, out _))
+        {
+            _resolvedDllPath = path;
+            return true;
+        }
+
+        var localPath = Path.Combine(AppContext.BaseDirectory, DllName);
+        if (File.Exists(localPath) && NativeLibrary.TryLoad(localPath, out _))
+        {
+            _resolvedDllPath = localPath;
+            return true;
+        }
+
+        return NativeLibrary.TryLoad(DllName, out _);
+    }
+
+    private static IntPtr ResolveNativeLibrary(string libraryName, Assembly assembly, DllImportSearchPath? searchPath)
+    {
+        if (!string.Equals(libraryName, DllName, StringComparison.OrdinalIgnoreCase))
+            return IntPtr.Zero;
+
+        if (!string.IsNullOrWhiteSpace(_resolvedDllPath) && NativeLibrary.TryLoad(_resolvedDllPath, out var handle))
+            return handle;
+
+        var extracted = EnsureExtractedBridgePath();
+        if (!string.IsNullOrWhiteSpace(extracted) && NativeLibrary.TryLoad(extracted, out handle))
+        {
+            _resolvedDllPath = extracted;
+            return handle;
+        }
+
+        return IntPtr.Zero;
+    }
+
+    private static string? EnsureExtractedBridgePath()
+    {
+        try
+        {
+            var asm = typeof(VetroffNativeBridge).Assembly;
+            using var stream = asm.GetManifestResourceStream(EmbeddedResourceName);
+            if (stream is null)
+                return null;
+
+            using var ms = new MemoryStream();
+            stream.CopyTo(ms);
+            var bytes = ms.ToArray();
+            var hash = Convert.ToHexString(SHA256.HashData(bytes))[..16].ToLowerInvariant();
+
+            var targetDir = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "MediaGrabber",
+                "native",
+                hash);
+            Directory.CreateDirectory(targetDir);
+
+            var dllPath = Path.Combine(targetDir, DllName);
+            if (!File.Exists(dllPath) || new FileInfo(dllPath).Length != bytes.Length)
+            {
+                var tmp = dllPath + ".tmp";
+                File.WriteAllBytes(tmp, bytes);
+                File.Move(tmp, dllPath, overwrite: true);
+            }
+
+            return dllPath;
+        }
+        catch
+        {
+            return null;
+        }
+    }
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
     public static extern int VetroffStart(
@@ -32,6 +119,11 @@ internal static class VetroffNativeBridge
         byte[] linkUtf8,
         byte[] errBuf,
         int errBufLen);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    public static extern int VetroffGetSnapshot(
+        byte[] outBuf,
+        int outBufLen);
 }
 
 public sealed class VetroffProxyService : IDisposable
@@ -45,7 +137,7 @@ public sealed class VetroffProxyService : IDisposable
 
     public VetroffProxyService()
     {
-        _nativeLoaded = CheckNativeBridgeAvailable();
+        _nativeLoaded = VetroffNativeBridge.EnsureNativeLoaded();
     }
 
     public bool IsEmbeddedModuleAvailable => _nativeLoaded;
@@ -105,7 +197,7 @@ public sealed class VetroffProxyService : IDisposable
 
             if (!_nativeLoaded)
             {
-                _nativeLoaded = CheckNativeBridgeAvailable();
+                _nativeLoaded = VetroffNativeBridge.EnsureNativeLoaded();
                 if (!_nativeLoaded)
                     throw new InvalidOperationException("Встроенный модуль VetrOFF недоступен в этой сборке. Скачайте официальный Dev-билд.");
             }
@@ -119,10 +211,9 @@ public sealed class VetroffProxyService : IDisposable
             var outAddrBuf = new byte[256];
             var errBuf = new byte[1024];
 
-            int rc;
             lock (_sync)
             {
-                rc = VetroffNativeBridge.VetroffStart(
+                int rc = VetroffNativeBridge.VetroffStart(
                     linkBytes,
                     listenBytes,
                     outAddrBuf,
@@ -162,7 +253,7 @@ public sealed class VetroffProxyService : IDisposable
                 }
                 catch
                 {
-                    // Ignore shutdown errors
+                    // Ignore
                 }
             }
 
@@ -173,15 +264,46 @@ public sealed class VetroffProxyService : IDisposable
         StateChanged?.Invoke();
     }
 
+    public int GetActiveConnectionsCount()
+    {
+        if (!IsConnected)
+            return 0;
+
+        try
+        {
+            var buf = new byte[4096];
+            if (VetroffNativeBridge.VetroffGetSnapshot(buf, buf.Length) != 0)
+                return 0;
+
+            var json = ReadNullTerminatedUtf8(buf);
+            if (string.IsNullOrWhiteSpace(json))
+                return 0;
+
+            using var doc = JsonDocument.Parse(json);
+            int tcp = doc.RootElement.TryGetProperty("tcp_connections", out var t) && t.TryGetInt32(out var tv) ? tv : 0;
+            int udp = doc.RootElement.TryGetProperty("udp_connections", out var u) && u.TryGetInt32(out var uv) ? uv : 0;
+            return tcp + udp;
+        }
+        catch
+        {
+            return 0;
+        }
+    }
+
     public string? GetEffectiveProxy(VideoPlatform platform, AppSettings settings, bool useSocks5hForCli = false)
     {
         if (IsConnected)
         {
-            if (settings.VetroffRouteMode == VetroffRouteMode.SmartRfBypass &&
-                platform is VideoPlatform.VKontakte or VideoPlatform.Rutube)
+            bool shouldProxy = settings.VetroffRouteMode switch
             {
+                VetroffRouteMode.OnlyYouTubeAndNnm => platform is VideoPlatform.YouTube or VideoPlatform.NnmClub,
+                VetroffRouteMode.SmartRfBypass => platform is not (VideoPlatform.VKontakte or VideoPlatform.Rutube),
+                VetroffRouteMode.AllTraffic => true,
+                _ => platform is VideoPlatform.YouTube or VideoPlatform.NnmClub
+            };
+
+            if (!shouldProxy)
                 return null;
-            }
 
             var scheme = useSocks5hForCli ? "socks5h" : "socks5";
             return $"{scheme}://{ActiveListenAddress}";
@@ -193,7 +315,7 @@ public sealed class VetroffProxyService : IDisposable
         return null;
     }
 
-    public HttpClient CreateHttpClient(VideoPlatform platform, AppSettings settings, TimeSpan? timeout = null)
+    public HttpClient CreateHttpClient(VideoPlatform platform, AppSettings settings, TimeSpan? timeout = null, CookieContainer? cookies = null)
     {
         var proxyUri = GetEffectiveProxy(platform, settings, useSocks5hForCli: false);
         var handler = new SocketsHttpHandler
@@ -202,6 +324,12 @@ public sealed class VetroffProxyService : IDisposable
             AllowAutoRedirect = true,
             PooledConnectionLifetime = TimeSpan.FromMinutes(3)
         };
+
+        if (cookies is not null)
+        {
+            handler.CookieContainer = cookies;
+            handler.UseCookies = true;
+        }
 
         if (!string.IsNullOrWhiteSpace(proxyUri))
         {
@@ -223,10 +351,10 @@ public sealed class VetroffProxyService : IDisposable
         return client;
     }
 
-    public async Task<(bool Ok, string Message)> TestConnectionAsync(AppSettings settings, CancellationToken ct = default)
+    public async Task<(bool Ok, long LatencyMs, string Message)> TestConnectionAsync(AppSettings settings, CancellationToken ct = default)
     {
         if (!IsConnected)
-            return (false, "VetrOFF Proxy не запущен. Сначала нажмите «Подключить VPN».");
+            return (false, -1, "VetrOFF Proxy не запущен. Сначала нажмите «Подключить VPN».");
 
         var sw = Stopwatch.StartNew();
         try
@@ -236,30 +364,14 @@ public sealed class VetroffProxyService : IDisposable
             sw.Stop();
 
             if (response.IsSuccessStatusCode || response.StatusCode == HttpStatusCode.NoContent)
-                return (true, $"YouTube доступен через встроенный VetrOFF ({sw.ElapsedMilliseconds} мс)");
+                return (true, sw.ElapsedMilliseconds, $"YouTube доступен ({sw.ElapsedMilliseconds} мс)");
 
-            return (false, $"Ответ сервера: {(int)response.StatusCode} ({sw.ElapsedMilliseconds} мс)");
+            return (false, sw.ElapsedMilliseconds, $"Ответ сервера: {(int)response.StatusCode} ({sw.ElapsedMilliseconds} мс)");
         }
         catch (Exception ex)
         {
             sw.Stop();
-            return (false, $"Нет ответа через прокси: {ex.Message}");
-        }
-    }
-
-    private static bool CheckNativeBridgeAvailable()
-    {
-        try
-        {
-            var localPath = Path.Combine(AppContext.BaseDirectory, VetroffNativeBridge.DllName);
-            if (File.Exists(localPath) && NativeLibrary.TryLoad(localPath, out _))
-                return true;
-
-            return NativeLibrary.TryLoad(VetroffNativeBridge.DllName, out _);
-        }
-        catch
-        {
-            return false;
+            return (false, -1, $"Нет ответа через прокси: {ex.Message}");
         }
     }
 
