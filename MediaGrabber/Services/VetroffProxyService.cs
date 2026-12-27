@@ -16,32 +16,34 @@ internal static class VetroffNativeBridge
     public const string DllName = "vetroff_bridge.dll";
     public const string EmbeddedResourceName = "MediaGrabber.Native.vetroff_bridge.dll";
 
-    private static string? _resolvedDllPath;
+    private static readonly object LoadLock = new();
+    private static IntPtr _nativeHandle;
     private static bool _resolverRegistered;
 
     public static bool EnsureNativeLoaded()
     {
-        if (!_resolverRegistered)
+        lock (LoadLock)
         {
-            _resolverRegistered = true;
-            NativeLibrary.SetDllImportResolver(typeof(VetroffNativeBridge).Assembly, ResolveNativeLibrary);
-        }
+            if (_nativeHandle != IntPtr.Zero)
+                return true;
 
-        var path = EnsureExtractedBridgePath();
-        if (!string.IsNullOrWhiteSpace(path) && NativeLibrary.TryLoad(path, out _))
-        {
-            _resolvedDllPath = path;
-            return true;
-        }
+            try
+            {
+                if (!_resolverRegistered)
+                {
+                    NativeLibrary.SetDllImportResolver(typeof(VetroffNativeBridge).Assembly, ResolveNativeLibrary);
+                    _resolverRegistered = true;
+                }
 
-        var localPath = Path.Combine(AppContext.BaseDirectory, DllName);
-        if (File.Exists(localPath) && NativeLibrary.TryLoad(localPath, out _))
-        {
-            _resolvedDllPath = localPath;
-            return true;
+                var path = EnsureExtractedBridgePath();
+                return !string.IsNullOrWhiteSpace(path) &&
+                       NativeLibrary.TryLoad(path, out _nativeHandle);
+            }
+            catch
+            {
+                return false;
+            }
         }
-
-        return NativeLibrary.TryLoad(DllName, out _);
     }
 
     private static IntPtr ResolveNativeLibrary(string libraryName, Assembly assembly, DllImportSearchPath? searchPath)
@@ -49,17 +51,7 @@ internal static class VetroffNativeBridge
         if (!string.Equals(libraryName, DllName, StringComparison.OrdinalIgnoreCase))
             return IntPtr.Zero;
 
-        if (!string.IsNullOrWhiteSpace(_resolvedDllPath) && NativeLibrary.TryLoad(_resolvedDllPath, out var handle))
-            return handle;
-
-        var extracted = EnsureExtractedBridgePath();
-        if (!string.IsNullOrWhiteSpace(extracted) && NativeLibrary.TryLoad(extracted, out handle))
-        {
-            _resolvedDllPath = extracted;
-            return handle;
-        }
-
-        return IntPtr.Zero;
+        return EnsureNativeLoaded() ? _nativeHandle : IntPtr.Zero;
     }
 
     private static string? EnsureExtractedBridgePath()
@@ -135,12 +127,9 @@ public sealed class VetroffProxyService : IDisposable
 
     public event Action? StateChanged;
 
-    public VetroffProxyService()
-    {
-        _nativeLoaded = VetroffNativeBridge.EnsureNativeLoaded();
-    }
-
-    public bool IsEmbeddedModuleAvailable => _nativeLoaded;
+    public bool IsEmbeddedModuleAvailable =>
+        _nativeLoaded || typeof(VetroffNativeBridge).Assembly.GetManifestResourceInfo(
+            VetroffNativeBridge.EmbeddedResourceName) is not null;
 
     public bool IsConnected
     {
