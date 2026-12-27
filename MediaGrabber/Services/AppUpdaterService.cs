@@ -131,15 +131,13 @@ public sealed partial class AppUpdaterService
             $ErrorActionPreference = 'Stop'
             $target = {{Quote(currentExe)}}
             $source = {{Quote(newExePath)}}
-            $backup = $target + '.previous'
             try {
                 Wait-Process -Id {{Environment.ProcessId}} -Timeout 120 -ErrorAction SilentlyContinue
                 if (Get-Process -Id {{Environment.ProcessId}} -ErrorAction SilentlyContinue) { throw 'Application still running' }
                 $staged = $target + '.update'
                 Copy-Item -LiteralPath $source -Destination $staged -Force
-                [System.IO.File]::Replace($staged, $target, $backup)
-                try { Start-Process -FilePath $target -WorkingDirectory (Split-Path -Parent $target) }
-                catch { [System.IO.File]::Replace($backup, $target, $null); throw }
+                [System.IO.File]::Replace($staged, $target, $null)
+                Start-Process -FilePath $target -WorkingDirectory (Split-Path -Parent $target)
                 Remove-Item -LiteralPath $source -Force
             } catch {
                 Add-Content -LiteralPath (Join-Path $env:TEMP 'MediaGrabber-update-error.log') -Value $_
