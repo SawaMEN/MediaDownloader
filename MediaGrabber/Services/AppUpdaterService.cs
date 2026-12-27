@@ -127,7 +127,7 @@ public sealed partial class AppUpdaterService
         progress?.Report(100);
 
         static string Quote(string value) => "'" + value.Replace("'", "''") + "'";
-        var script = $"""
+        var script = $$"""
             $ErrorActionPreference = 'Stop'
             $target = {{Quote(currentExe)}}
             $source = {{Quote(newExePath)}}
