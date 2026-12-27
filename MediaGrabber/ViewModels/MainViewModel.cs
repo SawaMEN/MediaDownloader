@@ -1546,6 +1546,8 @@ public sealed class MainViewModel : ObservableObject
     // ==================== Auto-Update Logic ====================
     private async Task CheckForAppUpdateAsync(bool silent)
     {
+        if (IsCheckingUpdate || IsUpdatingApp)
+            return;
         IsCheckingUpdate = true;
         try
         {
@@ -1558,6 +1560,8 @@ public sealed class MainViewModel : ObservableObject
 
             if (!silent)
                 ShowToast(UpdateBannerText);
+            else if (info.IsUpdateAvailable && !Downloads.Any(d => d.IsActive))
+                await InstallAppUpdateAsync();
         }
         catch (Exception ex)
         {
