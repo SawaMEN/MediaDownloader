@@ -39,6 +39,7 @@ public sealed partial class AppUpdaterService
 
         using var http = _vetroffProxy.CreateHttpClient(VideoPlatform.Other, settings, TimeSpan.FromSeconds(15));
         http.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");
+        http.DefaultRequestHeaders.UserAgent.ParseAdd("MediaGrabber/" + currentStr);
 
         using var response = await http.GetAsync(DevReleaseApiUrl, ct);
         response.EnsureSuccessStatusCode();
@@ -87,7 +88,11 @@ public sealed partial class AppUpdaterService
         if (string.IsNullOrWhiteSpace(currentExe) || !currentExe.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("Автообновление доступно только для собранного MediaGrabber.exe.");
 
-        var tempDir = Path.Combine(Path.GetTempPath(), "MediaGrabberUpdate");
+        if (!Uri.TryCreate(downloadUrl, UriKind.Absolute, out var uri) || uri.Scheme != "https" ||
+            uri.Host != "github.com" || uri.AbsolutePath != "/SawaMEN/MediaDownloader/releases/download/dev/MediaGrabber.exe")
+            throw new InvalidOperationException("Недопустимый адрес обновления.");
+
+        var tempDir = Path.Combine(Path.GetTempPath(), "MediaGrabberUpdate", Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(tempDir);
         var newExePath = Path.Combine(tempDir, "MediaGrabber.new.exe");
 
@@ -111,32 +116,46 @@ public sealed partial class AppUpdaterService
             }
         }
 
+        if (totalBytes.HasValue && new FileInfo(newExePath).Length != totalBytes.Value)
+            throw new IOException("Обновление загружено не полностью.");
+        using (var file = File.OpenRead(newExePath))
+        {
+            if (file.ReadByte() != 'M' || file.ReadByte() != 'Z')
+                throw new IOException("Загруженный файл не является EXE.");
+        }
+
         progress?.Report(100);
 
-        var scriptPath = Path.Combine(tempDir, "apply_update.cmd");
-        var pid = Environment.ProcessId;
+        static string Quote(string value) => "'" + value.Replace("'", "''") + "'";
         var script = $"""
-            @echo off
-            :waitloop
-            tasklist /FI "PID eq {pid}" 2>NUL | find /I "{pid}" >NUL
-            if not errorlevel 1 (
-                timeout /t 1 /nobreak >NUL
-                goto waitloop
-            )
-            copy /Y "{newExePath}" "{currentExe}" >NUL
-            start "" "{currentExe}"
-            del /Q "{newExePath}" >NUL 2>&1
-            del /Q "%~f0" >NUL 2>&1
+            $ErrorActionPreference = 'Stop'
+            $target = {{Quote(currentExe)}}
+            $source = {{Quote(newExePath)}}
+            $backup = $target + '.previous'
+            try {
+                Wait-Process -Id {{Environment.ProcessId}} -Timeout 120 -ErrorAction SilentlyContinue
+                if (Get-Process -Id {{Environment.ProcessId}} -ErrorAction SilentlyContinue) { throw 'Application still running' }
+                $staged = $target + '.update'
+                Copy-Item -LiteralPath $source -Destination $staged -Force
+                [System.IO.File]::Replace($staged, $target, $backup)
+                try { Start-Process -FilePath $target -WorkingDirectory (Split-Path -Parent $target) }
+                catch { [System.IO.File]::Replace($backup, $target, $null); throw }
+                Remove-Item -LiteralPath $source -Force
+            } catch {
+                Add-Content -LiteralPath (Join-Path $env:TEMP 'MediaGrabber-update-error.log') -Value $_
+                if (-not (Get-Process -Id {{Environment.ProcessId}} -ErrorAction SilentlyContinue)) {
+                    Start-Process -FilePath $target -ErrorAction SilentlyContinue
+                }
+            }
             """;
 
-        await File.WriteAllTextAsync(scriptPath, script, ct);
-
-        Process.Start(new ProcessStartInfo
+        var encoded = Convert.ToBase64String(System.Text.Encoding.Unicode.GetBytes(script));
+        _ = Process.Start(new ProcessStartInfo
         {
-            FileName = "cmd.exe",
-            Arguments = $"/C \"{scriptPath}\"",
+            FileName = Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe"),
+            Arguments = "-NoProfile -NonInteractive -EncodedCommand " + encoded,
             UseShellExecute = false,
             CreateNoWindow = true
-        });
+        }) ?? throw new InvalidOperationException("Не удалось запустить обновление.");
     }
 }
