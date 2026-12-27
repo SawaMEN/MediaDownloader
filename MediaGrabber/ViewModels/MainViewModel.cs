@@ -101,7 +101,6 @@ public sealed class MainViewModel : ObservableObject
     private bool _isToastVisible;
     private bool _isToastError;
 
-    public event Action<string, string>? TrayNotificationRequested;
 
     public MainViewModel()
     {
@@ -988,19 +987,6 @@ public sealed class MainViewModel : ObservableObject
         }
     }
 
-    public bool MinimizeToTrayOnClose
-    {
-        get => _settings.MinimizeToTrayOnClose;
-        set
-        {
-            if (_settings.MinimizeToTrayOnClose != value)
-            {
-                _settings.MinimizeToTrayOnClose = value;
-                OnPropertyChanged();
-                _settingsService.SaveSettings(_settings);
-            }
-        }
-    }
 
     public bool ShowTorrentFilePicker
     {
@@ -2084,7 +2070,6 @@ public sealed class MainViewModel : ObservableObject
 
             var doneTitle = Truncate(item.Title, 46);
             ShowToast($"Готово: {doneTitle}");
-            TrayNotificationRequested?.Invoke("MediaGrabber — Загрузка завершена", doneTitle);
 
             if (OpenFolderAfterDownload)
             {
