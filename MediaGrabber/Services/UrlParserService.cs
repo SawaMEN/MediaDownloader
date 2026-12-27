@@ -34,7 +34,7 @@ public static partial class UrlParserService
     [GeneratedRegex(@"https?://[^\s<>""'\]\)]+", RegexOptions.IgnoreCase)]
     private static partial Regex HttpUrlRegex();
 
-    [GeneratedRegex(@"(?:(?:www\.|m\.|music\.)?(?:youtube\.com|youtu\.be|vk\.com|vkvideo\.ru|vk\.cc|rutube\.ru|nnmclub\.to|nnm-club\.me)/[^\s<>""'\]\)]+)", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"(?:(?:www\.|m\.|music\.)?(?:youtube\.com|youtu\.be|vk\.com|vk\.ru|vkvideo\.ru|vk\.cc|rutube\.ru|nnmclub\.to|nnm-club\.me)/[^\s<>""'\]\)]+)", RegexOptions.IgnoreCase)]
     private static partial Regex BareKnownDomainRegex();
 
     [GeneratedRegex(@"video(-?\d+_\d+)", RegexOptions.IgnoreCase)]
@@ -198,8 +198,9 @@ public static partial class UrlParserService
         || host.EndsWith(".youtube.com", StringComparison.Ordinal);
 
     private static bool IsVkHost(string host) =>
-        host is "vk.com" or "m.vk.com" or "vkvideo.ru" or "m.vkvideo.ru" or "vk.cc"
+        host is "vk.com" or "m.vk.com" or "vk.ru" or "m.vk.ru" or "vkvideo.ru" or "m.vkvideo.ru" or "vk.cc"
         || host.EndsWith(".vk.com", StringComparison.Ordinal)
+        || host.EndsWith(".vk.ru", StringComparison.Ordinal)
         || host.EndsWith(".vkvideo.ru", StringComparison.Ordinal);
 
     private static bool IsRutubeHost(string host) =>
@@ -272,7 +273,7 @@ public static partial class UrlParserService
             return new ParsedVideoUrl(true, uri.AbsoluteUri, VideoPlatform.VKontakte, DownloadKind.Video, false, "ВКонтакте (короткая ссылка)");
 
         if (path.Contains("video_ext.php", StringComparison.OrdinalIgnoreCase))
-            return new ParsedVideoUrl(true, uri.AbsoluteUri, VideoPlatform.VKontakte, DownloadKind.Video, false, "ВКонтакте (embed-ссылка)");
+            return new ParsedVideoUrl(true, host is "vk.ru" or "m.vk.ru" or "www.vk.ru" ? new UriBuilder(uri) { Host = "vk.com" }.Uri.AbsoluteUri : uri.AbsoluteUri, VideoPlatform.VKontakte, DownloadKind.Video, false, "ВКонтакте (embed-ссылка)");
 
         var zParam = query["z"];
         if (!string.IsNullOrWhiteSpace(zParam))
@@ -304,6 +305,9 @@ public static partial class UrlParserService
         }
 
         var normalized = uri.AbsoluteUri
+            .Replace("://vk.ru/", "://vk.com/", StringComparison.OrdinalIgnoreCase)
+            .Replace("://www.vk.ru/", "://vk.com/", StringComparison.OrdinalIgnoreCase)
+            .Replace("://m.vk.ru/", "://vk.com/", StringComparison.OrdinalIgnoreCase)
             .Replace("://m.vk.com/", "://vk.com/", StringComparison.OrdinalIgnoreCase)
             .Replace("://m.vkvideo.ru/", "://vkvideo.ru/", StringComparison.OrdinalIgnoreCase);
 
