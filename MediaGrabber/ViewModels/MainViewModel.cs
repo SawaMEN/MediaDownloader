@@ -114,8 +114,8 @@ public sealed class MainViewModel : ObservableObject
         _updaterService = new AppUpdaterService(_vetroffProxy);
         _settings = _settingsService.LoadSettings();
 
-        // Route YouTube & NNM-Club thumbnails asynchronously through VetrOFF Proxy
-        ProxiedImage.Configure(platform => _vetroffProxy.CreateHttpClient(platform, _settings, TimeSpan.FromSeconds(12)));
+        // Route YouTube & NNM-Club thumbnails asynchronously through pooled VetrOFF HttpClient
+        ProxiedImage.Configure(platform => _vetroffProxy.GetSharedHttpClient(platform, _settings));
 
         _selectedQuality = _settings.DefaultQuality;
         _selectedFormat = _settings.DefaultFormat;
@@ -145,9 +145,16 @@ public sealed class MainViewModel : ObservableObject
                 OnPropertyChanged(nameof(VetroffLogLine));
                 OnPropertyChanged(nameof(ShowCatalogVpnHint));
                 if (!IsVetroffConnected)
+                {
+                    _vpnStatsTimer.Stop();
                     VetroffConnectionsText = string.Empty;
+                }
                 else
+                {
                     ProxiedImage.ClearCache();
+                    if (!_vpnStatsTimer.IsEnabled)
+                        _vpnStatsTimer.Start();
+                }
                 RelayCommand.RaiseCanExecuteChanged();
             });
         };
@@ -162,10 +169,10 @@ public sealed class MainViewModel : ObservableObject
             }
             else
             {
+                _vpnStatsTimer.Stop();
                 VetroffConnectionsText = string.Empty;
             }
         };
-        _vpnStatsTimer.Start();
 
         Downloads = new ObservableCollection<DownloadItem>();
         Downloads.CollectionChanged += (_, _) =>
@@ -177,7 +184,7 @@ public sealed class MainViewModel : ObservableObject
         CatalogResults = new ObservableCollection<CatalogItem>();
         CatalogResults.CollectionChanged += (_, _) => OnPropertyChanged(nameof(CatalogResultsCount));
 
-        History = new ObservableCollection<HistoryEntry>(_settingsService.LoadHistory());
+        History = new ObservableCollection<HistoryEntry>();
         History.CollectionChanged += (_, _) => OnPropertyChanged(nameof(HistoryCount));
 
         FilteredHistory = CollectionViewSource.GetDefaultView(History);
@@ -357,9 +364,6 @@ public sealed class MainViewModel : ObservableObject
         InstallOrUpdateToolsCommand = new AsyncRelayCommand(
             () => InstallOrUpdateToolsAsync(forceUpdateYtDlp: true),
             () => !IsInstallingTools);
-
-        RefreshToolStatus();
-        RestoreSavedQueue();
     }
 
     // ==================== Collections & Options ====================
@@ -1229,7 +1233,24 @@ public sealed class MainViewModel : ObservableObject
     // ==================== Public Lifecycle Methods ====================
     public async Task InitializeAsync()
     {
-        RefreshToolStatus();
+        // Offload startup disk I/O and PATH probing to background thread so window renders immediately
+        var (history, queue, hasYtDlp, hasFfmpeg, hasAria2) = await Task.Run(() => (
+            _settingsService.LoadHistory(),
+            _settingsService.LoadQueue(),
+            _toolManager.IsYtDlpAvailable,
+            _toolManager.IsFfmpegAvailable,
+            _toolManager.IsAria2Available));
+
+        foreach (var entry in history)
+            History.Add(entry);
+
+        RestoreSavedQueueEntries(queue);
+
+        IsYtDlpInstalled = hasYtDlp;
+        IsFfmpegInstalled = hasFfmpeg;
+        IsAria2Installed = hasAria2;
+        OnPropertyChanged(nameof(IsVetroffEmbeddedReady));
+
         if (IsYtDlpInstalled)
         {
             var version = await _toolManager.GetYtDlpVersionAsync();
@@ -1981,9 +2002,8 @@ public sealed class MainViewModel : ObservableObject
         return dest;
     }
 
-    private void RestoreSavedQueue()
+    private void RestoreSavedQueueEntries(List<SavedQueueEntry> saved)
     {
-        var saved = _settingsService.LoadQueue();
         foreach (var s in saved)
         {
             Downloads.Add(new DownloadItem

@@ -1,10 +1,10 @@
 using System.Collections.Concurrent;
 using System.IO;
+using System.Net.Http;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media.Imaging;
 using MediaGrabber.Models;
-using MediaGrabber.Services;
 
 namespace MediaGrabber.Converters;
 
@@ -12,12 +12,13 @@ public static class ProxiedImage
 {
     private static readonly ConcurrentDictionary<string, BitmapImage> Cache = new(StringComparer.OrdinalIgnoreCase);
     private static readonly SemaphoreSlim Concurrency = new(6, 6);
+    private static readonly HttpClient FallbackClient = new() { Timeout = TimeSpan.FromSeconds(10) };
 
-    private static Func<VideoPlatform, System.Net.Http.HttpClient>? _clientFactory;
+    private static Func<VideoPlatform, HttpClient>? _sharedClientProvider;
 
-    public static void Configure(Func<VideoPlatform, System.Net.Http.HttpClient> clientFactory)
+    public static void Configure(Func<VideoPlatform, HttpClient> sharedClientProvider)
     {
-        _clientFactory = clientFactory;
+        _sharedClientProvider = sharedClientProvider;
     }
 
     public static void ClearCache() => Cache.Clear();
@@ -56,15 +57,7 @@ public static class ProxiedImage
         try
         {
             var platform = DetectImagePlatform(url);
-            var bytes = await FetchImageBytesAsync(url, platform);
-            if (bytes is null || bytes.Length < 32)
-                return;
-
-            // Ensure the Image control still wants this exact URL (handles virtualization / quick changes)
-            if (!string.Equals(GetSourceUrl(image), url, StringComparison.Ordinal))
-                return;
-
-            var bitmap = DecodeFrozenBitmap(bytes);
+            var bitmap = await FetchAndDecodeBitmapAsync(url, platform);
             if (bitmap is null)
                 return;
 
@@ -95,20 +88,24 @@ public static class ProxiedImage
         return VideoPlatform.Other;
     }
 
-    private static async Task<byte[]?> FetchImageBytesAsync(string url, VideoPlatform platform)
+    private static async Task<BitmapImage?> FetchAndDecodeBitmapAsync(string url, VideoPlatform platform)
     {
         await Concurrency.WaitAsync();
         try
         {
-            using var client = _clientFactory is not null
-                ? _clientFactory(platform)
-                : new System.Net.Http.HttpClient { Timeout = TimeSpan.FromSeconds(10) };
+            var client = _sharedClientProvider is not null
+                ? _sharedClientProvider(platform)
+                : FallbackClient;
 
-            using var response = await client.GetAsync(url);
+            using var response = await client.GetAsync(url, HttpCompletionOption.ResponseContentRead);
             if (!response.IsSuccessStatusCode)
                 return null;
 
-            return await response.Content.ReadAsByteArrayAsync();
+            var bytes = await response.Content.ReadAsByteArrayAsync();
+            if (bytes.Length < 32)
+                return null;
+
+            return await Task.Run(() => DecodeFrozenBitmap(bytes));
         }
         finally
         {
@@ -124,7 +121,7 @@ public static class ProxiedImage
             var bitmap = new BitmapImage();
             bitmap.BeginInit();
             bitmap.CacheOption = BitmapCacheOption.OnLoad;
-            bitmap.DecodePixelWidth = 320;
+            bitmap.DecodePixelWidth = 280;
             bitmap.StreamSource = ms;
             bitmap.EndInit();
             bitmap.Freeze();

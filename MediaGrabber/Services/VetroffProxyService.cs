@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.IO;
 using System.Net;
@@ -121,6 +122,7 @@ internal static class VetroffNativeBridge
 public sealed class VetroffProxyService : IDisposable
 {
     private readonly object _sync = new();
+    private readonly ConcurrentDictionary<string, HttpClient> _sharedClients = new(StringComparer.OrdinalIgnoreCase);
     private string _activeListenAddress = string.Empty;
     private string _lastLogLine = "Встроенный модуль готов";
     private bool _nativeLoaded;
@@ -340,6 +342,44 @@ public sealed class VetroffProxyService : IDisposable
         return client;
     }
 
+    /// <summary>
+    /// Returns a pooled, reusable HttpClient keyed by effective proxy URI (do NOT dispose).
+    /// Eliminates TCP/TLS handshake churn when loading many thumbnails in the Catalog.
+    /// </summary>
+    public HttpClient GetSharedHttpClient(VideoPlatform platform, AppSettings settings)
+    {
+        var proxyUri = GetEffectiveProxy(platform, settings, useSocks5hForCli: false) ?? "__direct__";
+        return _sharedClients.GetOrAdd(proxyUri, key =>
+        {
+            var handler = new SocketsHttpHandler
+            {
+                AutomaticDecompression = DecompressionMethods.All,
+                AllowAutoRedirect = true,
+                PooledConnectionLifetime = TimeSpan.FromMinutes(3),
+                MaxConnectionsPerServer = 8
+            };
+
+            if (key != "__direct__")
+            {
+                handler.Proxy = new WebProxy(key);
+                handler.UseProxy = true;
+            }
+            else
+            {
+                handler.UseProxy = false;
+            }
+
+            var client = new HttpClient(handler, disposeHandler: true)
+            {
+                Timeout = TimeSpan.FromSeconds(12)
+            };
+            client.DefaultRequestHeaders.UserAgent.ParseAdd(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36");
+            client.DefaultRequestHeaders.AcceptLanguage.ParseAdd("ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7");
+            return client;
+        });
+    }
+
     public async Task<(bool Ok, long LatencyMs, string Message)> TestConnectionAsync(AppSettings settings, CancellationToken ct = default)
     {
         if (!IsConnected)
@@ -398,5 +438,13 @@ public sealed class VetroffProxyService : IDisposable
         return raw;
     }
 
-    public void Dispose() => Stop();
+    public void Dispose()
+    {
+        Stop();
+        foreach (var client in _sharedClients.Values)
+        {
+            try { client.Dispose(); } catch { /* ignore */ }
+        }
+        _sharedClients.Clear();
+    }
 }
